@@ -1,6 +1,6 @@
 #!/bin/bash
 # Installs LLVM 22 and a released goc on a GitHub runner (Ubuntu 24.04 x86-64
-# or macOS 15 arm64), and puts both on the PATH of the later steps.
+# or macOS arm64), and puts both on the PATH of the later steps.
 set -euo pipefail
 version=0.1.1
 case "$(uname -s)-$(uname -m)" in
