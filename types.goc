@@ -1,0 +1,208 @@
+// Package raft is a Raft consensus library in pure goc.
+//
+// It has two layers. Core is a deterministic state machine in the style of
+// etcd's raft: it is fed messages (Step) and clock ticks (Tick), and hands
+// back what to persist, send and apply (Ready); it does no I/O, so it is
+// tested on a simulated network. Raft is the driver around it, with an API
+// in the style of HashiCorp's raft: a file log (segmented WAL) and stable
+// store, a file snapshot store, a TCP transport, a user FSM applied on a
+// thread of its own, and Apply / Barrier / AddVoter / RemoveServer /
+// Snapshot / Shutdown.
+//
+// See README.md for the API, the differences from hashicorp/raft and the
+// known limits.
+package raft
+
+import "errors"
+
+// ServerID identifies a server in a configuration.
+type ServerID string
+
+// ServerAddress is the transport address of a server ("host:port").
+type ServerAddress string
+
+// ServerSuffrage is whether a server votes.
+type ServerSuffrage int
+
+const (
+	// Voter votes in elections and counts towards commit quorums.
+	Voter ServerSuffrage = iota
+	// Nonvoter receives the log but does not vote.
+	Nonvoter
+)
+
+func (s ServerSuffrage) String() string {
+	switch s {
+	case Voter:
+		return "Voter"
+	case Nonvoter:
+		return "Nonvoter"
+	}
+	return "ServerSuffrage"
+}
+
+// Server is one member of a configuration.
+type Server struct {
+	Suffrage ServerSuffrage
+	ID       ServerID
+	Address  ServerAddress
+}
+
+// Configuration is the cluster membership.
+type Configuration struct {
+	Servers Vec[Server]
+}
+
+// Clone returns a copy of c (Configuration is a value: callers may change
+// what they get without touching the library's copy).
+func (c *const Configuration) Clone() Configuration {
+	var out Configuration
+	out.Servers = append(out.Servers, c.Servers[:]...)
+	return move out
+}
+
+// find returns the server with id, nil when there is none.
+func (c *const Configuration) find(id ServerID) ?*const Server from c {
+	for i := 0; i < len(c.Servers); i++ {
+		if c.Servers[i].ID == id {
+			return &c.Servers[i]
+		}
+	}
+	return nil
+}
+
+// IsVoter reports whether id is a voter of c.
+func (c *const Configuration) IsVoter(id ServerID) bool {
+	if s := c.find(id); s != nil {
+		return s.Suffrage == Voter
+	}
+	return false
+}
+
+// Voters is the number of voters.
+func (c *const Configuration) Voters() int {
+	n := 0
+	for i := 0; i < len(c.Servers); i++ {
+		if c.Servers[i].Suffrage == Voter {
+			n++
+		}
+	}
+	return n
+}
+
+// LogType is the kind of a log entry.
+type LogType uint8
+
+const (
+	// LogCommand is a user command, applied to the FSM.
+	LogCommand LogType = 0
+	// LogNoop is what a new leader appends to commit entries of earlier terms.
+	LogNoop LogType = 1
+	// LogBarrier makes Barrier wait until every entry before it is applied.
+	LogBarrier LogType = 4
+	// LogConfiguration holds a membership configuration.
+	LogConfiguration LogType = 5
+)
+
+func (t LogType) String() string {
+	switch t {
+	case LogCommand:
+		return "LogCommand"
+	case LogNoop:
+		return "LogNoop"
+	case LogBarrier:
+		return "LogBarrier"
+	case LogConfiguration:
+		return "LogConfiguration"
+	}
+	return "LogType"
+}
+
+// Log is one log entry.
+type Log struct {
+	Index uint64
+	Term  uint64
+	Type  LogType
+	Data  Vec[byte]
+}
+
+func (l *const Log) clone() Log {
+	var d Vec[byte]
+	d = append(d, l.Data[:]...)
+	return Log{Index: l.Index, Term: l.Term, Type: l.Type, Data: move d}
+}
+
+// RaftState is a server's role.
+type RaftState int
+
+const (
+	Follower RaftState = iota
+	Candidate
+	Leader
+	Shutdown
+)
+
+func (s RaftState) String() string {
+	switch s {
+	case Follower:
+		return "Follower"
+	case Candidate:
+		return "Candidate"
+	case Leader:
+		return "Leader"
+	case Shutdown:
+		return "Shutdown"
+	}
+	return "Unknown"
+}
+
+// HardState is what must be on disk before a message that depends on it
+// is sent: the current term and the vote cast in it. Commit is recorded
+// too (informational: the commit index is re-learned after a restart).
+type HardState struct {
+	Term   uint64
+	Vote   ServerID
+	Commit uint64
+}
+
+// SnapshotMeta describes a snapshot: the last entry it covers and the
+// configuration in force at that entry.
+type SnapshotMeta struct {
+	Index              uint64
+	Term               uint64
+	Configuration      Configuration
+	ConfigurationIndex uint64
+}
+
+func (m *const SnapshotMeta) clone() SnapshotMeta {
+	return SnapshotMeta{Index: m.Index, Term: m.Term, Configuration: m.Configuration.Clone(), ConfigurationIndex: m.ConfigurationIndex}
+}
+
+var (
+	// ErrNotLeader is a request that only a leader can serve, made on a
+	// server that is not one.
+	ErrNotLeader = errors.New("node is not the leader")
+	// ErrLeadershipLost is a request whose outcome is unknown because the
+	// leader lost its leadership before the entry committed.
+	ErrLeadershipLost = errors.New("leadership lost while committing log")
+	// ErrRaftShutdown is a request made to (or pending on) a server that
+	// has shut down.
+	ErrRaftShutdown = errors.New("raft is already shutdown")
+	// ErrEnqueueTimeout is a request that timed out.
+	ErrEnqueueTimeout = errors.New("timed out enqueuing operation")
+	// ErrLeadershipTransferInProgress is a write refused while the leader
+	// is handing its leadership over.
+	ErrLeadershipTransferInProgress = errors.New("leadership transfer in progress")
+	// ErrCantBootstrap is BootstrapCluster on a server with existing state.
+	ErrCantBootstrap = errors.New("bootstrap only works on new clusters")
+	// ErrConfigurationChanging is a membership change made while another
+	// one has not committed yet (the driver queues changes, so this reaches
+	// a caller only through Core).
+	ErrConfigurationChanging = errors.New("configuration change in progress")
+	// ErrUnknownServer is a request naming a server that is not in the
+	// configuration.
+	ErrUnknownServer = errors.New("unknown server")
+	// ErrNothingNewToSnapshot is Snapshot with nothing applied since the
+	// last snapshot.
+	ErrNothingNewToSnapshot = errors.New("nothing new to snapshot")
+)

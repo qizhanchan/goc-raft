@@ -1,0 +1,1207 @@
+package raft
+
+import (
+	"mem"
+	"slices"
+)
+
+// MsgType is the kind of a Message.
+type MsgType uint8
+
+const (
+	MsgApp MsgType = iota + 1
+	MsgAppResp
+	MsgVote
+	MsgVoteResp
+	MsgPreVote
+	MsgPreVoteResp
+	MsgHeartbeat
+	MsgHeartbeatResp
+	MsgSnap
+	MsgTimeoutNow
+)
+
+func (t MsgType) String() string {
+	switch t {
+	case MsgApp:
+		return "MsgApp"
+	case MsgAppResp:
+		return "MsgAppResp"
+	case MsgVote:
+		return "MsgVote"
+	case MsgVoteResp:
+		return "MsgVoteResp"
+	case MsgPreVote:
+		return "MsgPreVote"
+	case MsgPreVoteResp:
+		return "MsgPreVoteResp"
+	case MsgHeartbeat:
+		return "MsgHeartbeat"
+	case MsgHeartbeatResp:
+		return "MsgHeartbeatResp"
+	case MsgSnap:
+		return "MsgSnap"
+	case MsgTimeoutNow:
+		return "MsgTimeoutNow"
+	}
+	return "MsgUnknown"
+}
+
+// Message is what servers send each other.
+//
+//   - MsgApp: Index/LogTerm are the entry before Entries; Commit the
+//     leader's commit index.
+//   - MsgAppResp: Index is the last entry the follower now matches; with
+//     Reject, Index echoes the rejected MsgApp's and RejectHint is the
+//     follower's last index (or less).
+//   - MsgVote / MsgPreVote: Index/LogTerm are the candidate's last entry;
+//     Force marks a campaign started by a leadership transfer.
+//   - MsgHeartbeat: Commit is min(the follower's match, the commit index).
+//   - MsgSnap: Snapshot describes the snapshot, SnapshotData holds it (the
+//     driver fills the data in; Core only names the snapshot).
+type Message struct {
+	Type         MsgType
+	From         ServerID
+	To           ServerID
+	Term         uint64
+	LogTerm      uint64
+	Index        uint64
+	Commit       uint64
+	Reject       bool
+	RejectHint   uint64
+	Force        bool
+	Entries      Vec[Log]
+	Snapshot     ?SnapshotMeta
+	SnapshotData Vec[byte]
+}
+
+// CoreConfig configures a Core.
+type CoreConfig struct {
+	ID ServerID
+	// ElectionTick is the number of ticks a follower waits without hearing
+	// from a leader before it campaigns (randomized up to twice that); a
+	// leader that has not heard from a quorum for as long steps down
+	// (CheckQuorum). HeartbeatTick is the leader's heartbeat period.
+	ElectionTick  int
+	HeartbeatTick int
+	// MaxEntriesPerMsg caps the entries of one MsgApp (hashicorp's
+	// MaxAppendEntries); MaxInflight the MsgApps in flight to a follower.
+	MaxEntriesPerMsg int
+	MaxInflight      int
+	// PreVote runs a pre-election before raising the term, so a server
+	// that was cut off cannot disrupt a working leader when it returns.
+	PreVote bool
+	// CheckQuorum makes a leader step down when it has not heard from a
+	// quorum for ElectionTick ticks, and makes followers that hear from a
+	// leader ignore vote requests (the leader lease).
+	CheckQuorum bool
+	// Seed seeds the election timeout randomization (tests set it to make
+	// runs reproducible).
+	Seed uint64
+}
+
+// CoreState is what a Core starts from: what the driver read back from
+// disk. Entries follow Snapshot.Index (or Offset when the log was
+// compacted below the snapshot).
+type CoreState struct {
+	Hard     HardState
+	Snapshot SnapshotMeta
+	// OffsetTerm is the term of the entry before Entries[0] when that entry
+	// is not the snapshot's last (the log was compacted below the snapshot);
+	// with no entries the log starts after the snapshot.
+	OffsetTerm uint64
+	Entries    Vec[Log]
+	// Applied is how far the FSM already is (the snapshot restored into
+	// it); entries after it are handed out again.
+	Applied uint64
+}
+
+// ReceivedSnapshot is a snapshot a leader sent: the driver stores it and
+// restores the FSM from it.
+type ReceivedSnapshot struct {
+	Meta SnapshotMeta
+	Data Vec[byte]
+}
+
+// Ready is what Core asks of the driver, in this order: persist
+// HardState (when changed), the received Snapshot (if any) and Entries
+// (entries at or below an index already on disk replace those), then send
+// Messages, then apply Committed.
+type Ready struct {
+	HardState        HardState
+	HardStateChanged bool
+	Snapshot         ?ReceivedSnapshot
+	Entries          Vec[Log]
+	Messages         Vec[Message]
+	Committed        Vec[Log]
+	// SoftChanged reports a change of leader or role since the last Ready.
+	SoftChanged bool
+	Lead        ServerID
+	State       RaftState
+}
+
+const (
+	stateFollower = iota
+	statePreCandidate
+	stateCandidate
+	stateLeader
+)
+
+const (
+	progressProbe = iota
+	progressReplicate
+	progressSnapshot
+)
+
+type progress struct {
+	match           uint64
+	next            uint64
+	state           int
+	paused          bool
+	pendingSnapshot uint64
+	recentActive    bool
+	inflight        Vec[uint64]
+}
+
+type confAt struct {
+	index uint64
+	conf  Configuration
+}
+
+// Core is the Raft state machine. It is not safe for concurrent use; the
+// driver calls it from one thread.
+type Core struct {
+	cfg CoreConfig
+	id  ServerID
+
+	term  uint64
+	vote  ServerID
+	lead  ServerID
+	state int
+
+	// The log: entries[k].Index == offset+1+k.
+	entries    Vec[Log]
+	offset     uint64
+	offsetTerm uint64
+	committed  uint64
+	applied    uint64
+	unstable   uint64 // first index not yet handed out for persisting
+
+	snap        SnapshotMeta // the latest local snapshot
+	pendingSnap ?ReceivedSnapshot
+
+	base  confAt       // configuration in force at offset
+	confs Vec[confAt] // configuration entries in the log, by index
+
+	prs   map[ServerID]progress
+	votes map[ServerID]bool
+
+	electionElapsed  int
+	heartbeatElapsed int
+	randomTimeout    int
+	rng              uint64
+
+	leadTransferee ServerID
+
+	msgs      Vec[Message]
+	prevHard  HardState
+	prevLead  ServerID
+	prevState RaftState
+}
+
+// NewCore starts a Core as a follower from st.
+func NewCore(cfg CoreConfig, move st CoreState) Core {
+	if cfg.ElectionTick <= 0 {
+		cfg.ElectionTick = 10
+	}
+	if cfg.HeartbeatTick <= 0 {
+		cfg.HeartbeatTick = 1
+	}
+	if cfg.MaxEntriesPerMsg <= 0 {
+		cfg.MaxEntriesPerMsg = 64
+	}
+	if cfg.MaxInflight <= 0 {
+		cfg.MaxInflight = 64
+	}
+	offset, offsetTerm := st.Snapshot.Index, st.Snapshot.Term
+	if len(st.Entries) > 0 {
+		offset = st.Entries[0].Index - 1
+		if offset != st.Snapshot.Index {
+			offsetTerm = st.OffsetTerm
+		}
+	}
+	seed := cfg.Seed
+	for i := 0; i < len(cfg.ID); i++ {
+		seed = seed*1099511628211 + uint64(cfg.ID[i])
+	}
+	if seed == 0 {
+		seed = 0x9E3779B97F4A7C15
+	}
+	c := Core{
+		cfg:        cfg,
+		id:         cfg.ID,
+		term:       st.Hard.Term,
+		vote:       st.Hard.Vote,
+		entries:    move st.Entries,
+		offset:     offset,
+		offsetTerm: offsetTerm,
+		committed:  st.Snapshot.Index,
+		applied:    st.Snapshot.Index,
+		snap:       st.Snapshot.clone(),
+		base:       confAt{index: st.Snapshot.ConfigurationIndex, conf: st.Snapshot.Configuration.Clone()},
+		prs:        map[ServerID]progress{},
+		votes:      map[ServerID]bool{},
+		rng:        seed,
+		prevHard:   st.Hard,
+	}
+	if st.Applied > c.applied {
+		c.applied = st.Applied
+		c.committed = st.Applied
+	}
+	if c.committed < offset {
+		c.committed = offset
+		c.applied = offset
+	}
+	c.unstable = c.lastIndex() + 1
+	for i := 0; i < len(c.entries); i++ {
+		e := &c.entries[i]
+		if e.Type == LogConfiguration {
+			if conf, err := DecodeConfiguration(e.Data[:]); err == nil {
+				c.confs = append(c.confs, confAt{index: e.Index, conf: move conf})
+			}
+		}
+	}
+	c.becomeFollower(c.term, "")
+	c.prevLead = ""
+	c.prevState = Follower
+	return move c
+}
+
+// ---- log ----
+
+func (c *const Core) lastIndex() uint64 { return c.offset + uint64(len(c.entries)) }
+
+func (c *const Core) lastTerm() uint64 {
+	t, _ := c.termAt(c.lastIndex())
+	return t
+}
+
+// termAt is the term of entry i; false when it was compacted or is past
+// the end.
+func (c *const Core) termAt(i uint64) (uint64, bool) {
+	if i == c.offset {
+		return c.offsetTerm, true
+	}
+	if i < c.offset || i > c.lastIndex() {
+		return 0, false
+	}
+	return c.entries[i-c.offset-1].Term, true
+}
+
+func (c *const Core) matchTerm(i, term uint64) bool {
+	t, ok := c.termAt(i)
+	return ok && t == term
+}
+
+// entriesFrom copies entries lo..hi (inclusive).
+func (c *const Core) entriesFrom(lo, hi uint64) Vec[Log] {
+	var out Vec[Log]
+	for i := lo; i <= hi && i <= c.lastIndex(); i++ {
+		if i <= c.offset {
+			continue
+		}
+		out = append(out, c.entries[i-c.offset-1].clone())
+	}
+	return move out
+}
+
+// truncateFrom drops entries i and after.
+func (c *Core) truncateFrom(i uint64) {
+	if i <= c.offset {
+		c.entries.Clear()
+	} else if i <= c.lastIndex() {
+		c.entries.Truncate(int(i - c.offset - 1))
+	}
+	if c.unstable > i {
+		c.unstable = i
+	}
+	for len(c.confs) > 0 && c.confs[len(c.confs)-1].index >= i {
+		c.confs.Pop()
+	}
+}
+
+// appendLog appends l (whose index is lastIndex+1).
+func (c *Core) appendLog(move l Log) {
+	c.noteConf(&l)
+	c.entries = append(c.entries, move l)
+}
+
+func (c *Core) noteConf(l *const Log) {
+	if l.Type != LogConfiguration {
+		return
+	}
+	if conf, err := DecodeConfiguration(l.Data[:]); err == nil {
+		c.confs = append(c.confs, confAt{index: l.Index, conf: move conf})
+	}
+}
+
+func (c *Core) commitTo(i uint64) {
+	if i > c.lastIndex() {
+		i = c.lastIndex()
+	}
+	if i > c.committed {
+		c.committed = i
+	}
+}
+
+// ---- configuration ----
+
+func (c *const Core) latest() *const confAt from c {
+	if len(c.confs) > 0 {
+		return &c.confs[len(c.confs)-1]
+	}
+	return &c.base
+}
+
+func (c *const Core) committedConf() *const confAt from c {
+	for i := len(c.confs) - 1; i >= 0; i-- {
+		if c.confs[i].index <= c.committed {
+			return &c.confs[i]
+		}
+	}
+	return &c.base
+}
+
+// confAtIndex is the configuration in force at entry i.
+func (c *const Core) confAtIndex(i uint64) *const confAt from c {
+	for k := len(c.confs) - 1; k >= 0; k-- {
+		if c.confs[k].index <= i {
+			return &c.confs[k]
+		}
+	}
+	return &c.base
+}
+
+func (c *const Core) promotable() bool { return c.latest().conf.IsVoter(c.id) }
+
+func (c *const Core) quorum() int { return c.latest().conf.Voters()/2 + 1 }
+
+// ---- roles ----
+
+func (c *Core) nextRand() uint64 {
+	c.rng ^= c.rng << 13
+	c.rng ^= c.rng >> 7
+	c.rng ^= c.rng << 17
+	return c.rng
+}
+
+func (c *Core) resetTimers() {
+	c.electionElapsed = 0
+	c.heartbeatElapsed = 0
+	c.randomTimeout = c.cfg.ElectionTick + int(c.nextRand()%uint64(c.cfg.ElectionTick))
+}
+
+func (c *Core) becomeFollower(term uint64, lead ServerID) {
+	if term != c.term {
+		c.term = term
+		c.vote = ""
+	}
+	c.state = stateFollower
+	c.lead = lead
+	c.leadTransferee = ""
+	c.resetTimers()
+}
+
+func (c *Core) becomePreCandidate() {
+	c.state = statePreCandidate
+	c.lead = ""
+	c.votes.Clear()
+}
+
+func (c *Core) becomeCandidate() {
+	c.term++
+	c.vote = c.id
+	c.state = stateCandidate
+	c.lead = ""
+	c.votes.Clear()
+	c.resetTimers()
+}
+
+func (c *Core) becomeLeader() {
+	c.state = stateLeader
+	c.lead = c.id
+	c.leadTransferee = ""
+	c.resetTimers()
+	c.prs.Clear()
+	c.syncProgress()
+	var ids Vec[ServerID]
+	for id, _ := range c.prs {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		if p := &c.prs[id]; p != nil {
+			p.recentActive = true
+		}
+	}
+	// A noop of the new term commits the entries of earlier terms.
+	c.appendEntries(Vec[Log]{Log{Type: LogNoop}})
+}
+
+// syncProgress gives every server of the latest configuration a progress
+// and drops those of servers no longer in it.
+func (c *Core) syncProgress() {
+	conf := c.latest().conf.Clone()
+	var drop Vec[ServerID]
+	for id, _ := range c.prs {
+		if conf.find(id) == nil {
+			drop = append(drop, id)
+		}
+	}
+	for _, id := range drop {
+		delete(c.prs, id)
+	}
+	for i := 0; i < len(conf.Servers); i++ {
+		id := conf.Servers[i].ID
+		if p := &c.prs[id]; p != nil {
+			continue
+		}
+		pr := progress{next: c.lastIndex() + 1, recentActive: true}
+		if id == c.id {
+			pr.match = c.lastIndex()
+		}
+		c.prs[id] = move pr
+	}
+}
+
+// ---- driving ----
+
+// Tick advances the logical clock by one tick.
+func (c *Core) Tick() {
+	if c.state == stateLeader {
+		c.tickLeader()
+		return
+	}
+	c.electionElapsed++
+	if c.promotable() && c.electionElapsed >= c.randomTimeout {
+		c.electionElapsed = 0
+		c.Campaign()
+	}
+}
+
+func (c *Core) tickLeader() {
+	c.heartbeatElapsed++
+	c.electionElapsed++
+	if c.electionElapsed >= c.cfg.ElectionTick {
+		c.electionElapsed = 0
+		if c.cfg.CheckQuorum && !c.quorumActive() {
+			c.becomeFollower(c.term, "")
+			return
+		}
+		c.leadTransferee = ""
+	}
+	if c.heartbeatElapsed >= c.cfg.HeartbeatTick {
+		c.heartbeatElapsed = 0
+		c.bcastHeartbeat()
+	}
+}
+
+// quorumActive reports whether a quorum of voters was heard from since the
+// last check, and starts the next check.
+func (c *Core) quorumActive() bool {
+	n := 0
+	var ids Vec[ServerID]
+	for id, _ := range c.prs {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		pr := c.prs.Take(id) ?? panic("raft: progress vanished")
+		if c.latest().conf.IsVoter(id) && (pr.recentActive || id == c.id) {
+			n++
+		}
+		pr.recentActive = id == c.id
+		c.prs[id] = move pr
+	}
+	return n >= c.quorum()
+}
+
+// Campaign starts an election now (a pre-election first with PreVote).
+func (c *Core) Campaign() {
+	if c.state == stateLeader || !c.promotable() {
+		return
+	}
+	if c.cfg.PreVote {
+		c.campaign(true, false)
+	} else {
+		c.campaign(false, false)
+	}
+}
+
+func (c *Core) campaign(pre bool, force bool) {
+	term := c.term + 1
+	typ := MsgPreVote
+	if pre {
+		c.becomePreCandidate()
+	} else {
+		c.becomeCandidate()
+		term = c.term
+		typ = MsgVote
+	}
+	c.votes[c.id] = true
+	if c.tally(true) >= c.quorum() {
+		if pre {
+			c.campaign(false, force)
+		} else {
+			c.becomeLeader()
+		}
+		return
+	}
+	conf := c.latest().conf.Clone()
+	for i := 0; i < len(conf.Servers); i++ {
+		s := &conf.Servers[i]
+		if s.ID == c.id || s.Suffrage != Voter {
+			continue
+		}
+		c.send(Message{Type: typ, To: s.ID, Term: term, Index: c.lastIndex(), LogTerm: c.lastTerm(), Force: force})
+	}
+}
+
+func (c *const Core) tally(granted bool) int {
+	n := 0
+	for id, v := range c.votes {
+		if v == granted && c.latest().conf.IsVoter(id) {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Core) send(move m Message) {
+	m.From = c.id
+	if m.Term == 0 {
+		m.Term = c.term
+	}
+	c.msgs = append(c.msgs, move m)
+}
+
+// Step feeds a message from a peer.
+func (c *Core) Step(move m Message) {
+	switch {
+	case m.Term > c.term:
+		if m.Type == MsgVote || m.Type == MsgPreVote {
+			inLease := c.cfg.CheckQuorum && c.lead != "" && c.electionElapsed < c.cfg.ElectionTick
+			if !m.Force && inLease {
+				return
+			}
+		}
+		switch {
+		case m.Type == MsgPreVote:
+		case m.Type == MsgPreVoteResp && !m.Reject:
+		case m.Type == MsgApp || m.Type == MsgHeartbeat || m.Type == MsgSnap:
+			c.becomeFollower(m.Term, m.From)
+		default:
+			c.becomeFollower(m.Term, "")
+		}
+	case m.Term < c.term:
+		if (c.cfg.CheckQuorum || c.cfg.PreVote) && (m.Type == MsgHeartbeat || m.Type == MsgApp) {
+			// Tell a stale leader about the new term.
+			c.send(Message{Type: MsgAppResp, To: m.From})
+		} else if m.Type == MsgPreVote {
+			c.send(Message{Type: MsgPreVoteResp, To: m.From, Reject: true})
+		}
+		return
+	}
+
+	if m.Type == MsgVote || m.Type == MsgPreVote {
+		c.handleVote(&m)
+		return
+	}
+	switch c.state {
+	case stateLeader:
+		c.stepLeader(move m)
+	case stateCandidate, statePreCandidate:
+		c.stepCandidate(move m)
+	default:
+		c.stepFollower(move m)
+	}
+}
+
+func (c *const Core) upToDate(index, term uint64) bool {
+	lt := c.lastTerm()
+	return term > lt || (term == lt && index >= c.lastIndex())
+}
+
+func (c *Core) handleVote(m *const Message) {
+	canVote := c.vote == m.From || (c.vote == "" && c.lead == "") || (m.Type == MsgPreVote && m.Term > c.term)
+	resp := MsgVoteResp
+	if m.Type == MsgPreVote {
+		resp = MsgPreVoteResp
+	}
+	if canVote && c.upToDate(m.Index, m.LogTerm) {
+		c.send(Message{Type: resp, To: m.From, Term: m.Term})
+		if m.Type == MsgVote {
+			c.electionElapsed = 0
+			c.vote = m.From
+		}
+		return
+	}
+	c.send(Message{Type: resp, To: m.From, Reject: true})
+}
+
+func (c *Core) stepFollower(move m Message) {
+	switch m.Type {
+	case MsgApp:
+		c.electionElapsed = 0
+		c.lead = m.From
+		c.handleAppend(move m)
+	case MsgHeartbeat:
+		c.electionElapsed = 0
+		c.lead = m.From
+		c.commitTo(m.Commit)
+		c.send(Message{Type: MsgHeartbeatResp, To: m.From})
+	case MsgSnap:
+		c.electionElapsed = 0
+		c.lead = m.From
+		c.handleSnapshot(move m)
+	case MsgTimeoutNow:
+		if c.promotable() {
+			c.campaign(false, true)
+		}
+	default:
+	}
+}
+
+func (c *Core) stepCandidate(move m Message) {
+	switch m.Type {
+	case MsgApp, MsgHeartbeat, MsgSnap:
+		c.becomeFollower(m.Term, m.From)
+		c.stepFollower(move m)
+	case MsgVoteResp, MsgPreVoteResp:
+		if (m.Type == MsgPreVoteResp) != (c.state == statePreCandidate) {
+			return
+		}
+		c.votes[m.From] = !m.Reject
+		if c.tally(true) >= c.quorum() {
+			if c.state == statePreCandidate {
+				c.campaign(false, m.Force)
+			} else {
+				c.becomeLeader()
+			}
+		} else if c.tally(false) >= c.quorum() {
+			c.becomeFollower(c.term, "")
+		}
+	default:
+	}
+}
+
+func (c *Core) handleAppend(move m Message) {
+	if m.Index < c.committed {
+		c.send(Message{Type: MsgAppResp, To: m.From, Index: c.committed})
+		return
+	}
+	if !c.matchTerm(m.Index, m.LogTerm) {
+		hint := m.Index
+		if c.lastIndex() < hint {
+			hint = c.lastIndex()
+		}
+		c.send(Message{Type: MsgAppResp, To: m.From, Index: m.Index, Reject: true, RejectHint: hint})
+		return
+	}
+	lastNew := m.Index + uint64(len(m.Entries))
+	for k := 0; k < len(m.Entries); k++ {
+		e := &m.Entries[k]
+		if c.matchTerm(e.Index, e.Term) {
+			continue
+		}
+		// A conflict (or the end of the log): replace from here.
+		if e.Index <= c.committed {
+			panic("raft: entry conflicts with a committed one")
+		}
+		c.truncateFrom(e.Index)
+		for j := k; j < len(m.Entries); j++ {
+			c.appendLog(m.Entries[j].clone())
+		}
+		break
+	}
+	commit := m.Commit
+	if commit > lastNew {
+		commit = lastNew
+	}
+	c.commitTo(commit)
+	c.send(Message{Type: MsgAppResp, To: m.From, Index: lastNew})
+}
+
+func (c *Core) handleSnapshot(move m Message) {
+	meta := (move m.Snapshot) ?? panic("raft: MsgSnap without a snapshot")
+	if meta.Index <= c.committed {
+		c.send(Message{Type: MsgAppResp, To: m.From, Index: c.committed})
+		return
+	}
+	if c.matchTerm(meta.Index, meta.Term) {
+		// The log already has it: just commit up to it.
+		c.commitTo(meta.Index)
+		c.send(Message{Type: MsgAppResp, To: m.From, Index: c.committed})
+		return
+	}
+	c.entries.Clear()
+	c.confs.Clear()
+	c.offset, c.offsetTerm = meta.Index, meta.Term
+	c.committed, c.applied = meta.Index, meta.Index
+	c.unstable = meta.Index + 1
+	c.base = confAt{index: meta.ConfigurationIndex, conf: meta.Configuration.Clone()}
+	c.snap = meta.clone()
+	idx := meta.Index
+	c.pendingSnap = ReceivedSnapshot{Meta: move meta, Data: move m.SnapshotData}
+	c.send(Message{Type: MsgAppResp, To: m.From, Index: idx})
+}
+
+// ---- leader ----
+
+func (c *Core) stepLeader(move m Message) {
+	if m.Type != MsgAppResp && m.Type != MsgHeartbeatResp {
+		return
+	}
+	taken := c.prs.Take(m.From)
+	if taken == nil {
+		return
+	}
+	pr := move taken
+	pr.recentActive = true
+	if m.Type == MsgHeartbeatResp {
+		pr.paused = false
+		behind := pr.match < c.lastIndex()
+		c.prs[m.From] = move pr
+		if behind {
+			c.sendAppend(m.From)
+		}
+		return
+	}
+	if m.Reject {
+		if c.decrTo(&pr, m.Index, m.RejectHint) {
+			if pr.state == progressReplicate {
+				pr.state = progressProbe
+				pr.inflight.Clear()
+			}
+			c.prs[m.From] = move pr
+			c.sendAppend(m.From)
+			return
+		}
+		c.prs[m.From] = move pr
+		return
+	}
+	updated := false
+	if m.Index > pr.match {
+		pr.match = m.Index
+		updated = true
+	}
+	if pr.next < m.Index+1 {
+		pr.next = m.Index + 1
+	}
+	pr.paused = false
+	for len(pr.inflight) > 0 && pr.inflight[0] <= m.Index {
+		_ = pr.inflight.Remove(0)
+	}
+	switch pr.state {
+	case progressProbe:
+		if updated {
+			pr.state = progressReplicate
+		}
+	case progressSnapshot:
+		if pr.match >= pr.pendingSnapshot {
+			pr.state = progressReplicate
+			pr.pendingSnapshot = 0
+			pr.next = pr.match + 1
+		}
+	}
+	match := pr.match
+	c.prs[m.From] = move pr
+	if c.maybeCommit() {
+		c.bcastAppend()
+	} else if updated {
+		c.sendAppend(m.From)
+	}
+	if m.From == c.leadTransferee && match == c.lastIndex() {
+		c.send(Message{Type: MsgTimeoutNow, To: m.From})
+	}
+}
+
+// decrTo moves a follower's next index back after a rejection; false for
+// a stale rejection.
+func (c *const Core) decrTo(pr *progress, rejected, hint uint64) bool {
+	if pr.state == progressReplicate {
+		if rejected <= pr.match {
+			return false
+		}
+		pr.next = pr.match + 1
+		return true
+	}
+	if pr.next-1 != rejected {
+		return false
+	}
+	n := rejected
+	if hint+1 < n {
+		n = hint + 1
+	}
+	if n < pr.match+1 {
+		n = pr.match + 1
+	}
+	if n < 1 {
+		n = 1
+	}
+	pr.next = n
+	pr.paused = false
+	return true
+}
+
+func (c *Core) bcastAppend() {
+	var ids Vec[ServerID]
+	for id, _ := range c.prs {
+		if id != c.id {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids[:])
+	for _, id := range ids {
+		c.sendAppend(id)
+	}
+}
+
+func (c *Core) bcastHeartbeat() {
+	var ids Vec[ServerID]
+	for id, _ := range c.prs {
+		if id != c.id {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids[:])
+	for _, id := range ids {
+		commit := uint64(0)
+		if p := &c.prs[id]; p != nil {
+			commit = p.match
+		}
+		if commit > c.committed {
+			commit = c.committed
+		}
+		c.send(Message{Type: MsgHeartbeat, To: id, Commit: commit})
+	}
+}
+
+func (c *Core) sendAppend(to ServerID) {
+	taken := c.prs.Take(to)
+	if taken == nil {
+		return
+	}
+	pr := move taken
+	if pr.paused || pr.state == progressSnapshot || len(pr.inflight) >= c.cfg.MaxInflight {
+		c.prs[to] = move pr
+		return
+	}
+	prevIndex := pr.next - 1
+	prevTerm, ok := c.termAt(prevIndex)
+	if !ok {
+		// Compacted away: the follower needs the snapshot.
+		if c.snap.Index == 0 {
+			c.prs[to] = move pr
+			return
+		}
+		pr.state = progressSnapshot
+		pr.pendingSnapshot = c.snap.Index
+		pr.inflight.Clear()
+		c.prs[to] = move pr
+		c.send(Message{Type: MsgSnap, To: to, Snapshot: c.snap.clone()})
+		return
+	}
+	hi := c.lastIndex()
+	if max := pr.next + uint64(c.cfg.MaxEntriesPerMsg) - 1; hi > max {
+		hi = max
+	}
+	ents := c.entriesFrom(pr.next, hi)
+	if pr.state == progressReplicate && len(ents) > 0 {
+		last := ents[len(ents)-1].Index
+		pr.next = last + 1
+		pr.inflight = append(pr.inflight, last)
+	} else if pr.state == progressProbe {
+		pr.paused = true
+	}
+	c.prs[to] = move pr
+	c.send(Message{Type: MsgApp, To: to, Index: prevIndex, LogTerm: prevTerm, Entries: move ents, Commit: c.committed})
+}
+
+// appendEntries appends entries of the current term on the leader.
+func (c *Core) appendEntries(move ents Vec[Log]) {
+	last := c.lastIndex()
+	for k := 0; k < len(ents); k++ {
+		ents[k].Index = last + 1 + uint64(k)
+		ents[k].Term = c.term
+	}
+	slices.Reverse(ents[:])
+	for len(ents) > 0 {
+		c.appendLog(ents.Pop() ?? panic("raft: empty"))
+	}
+	newLast := c.lastIndex()
+	if p := &c.prs[c.id]; p != nil {
+		p.match = newLast
+		p.next = newLast + 1
+	}
+	c.syncProgress()
+	if c.maybeCommit() {
+		c.afterCommit()
+	}
+	c.bcastAppend()
+}
+
+// maybeCommit advances the commit index to the highest index a quorum of
+// voters has, if that entry is of the current term.
+func (c *Core) maybeCommit() bool {
+	conf := c.latest().conf.Clone()
+	var matches Vec[uint64]
+	for i := 0; i < len(conf.Servers); i++ {
+		s := &conf.Servers[i]
+		if s.Suffrage != Voter {
+			continue
+		}
+		if p := &c.prs[s.ID]; p != nil {
+			matches = append(matches, p.match)
+		} else {
+			matches = append(matches, 0)
+		}
+	}
+	if len(matches) == 0 {
+		return false
+	}
+	slices.Sort(matches[:])
+	q := matches[len(matches)-(len(matches)/2+1)]
+	if q > c.committed && c.matchTerm(q, c.term) {
+		c.committed = q
+		c.afterCommit()
+		return true
+	}
+	return false
+}
+
+// afterCommit steps a leader down once a configuration without it as a
+// voter has committed.
+func (c *Core) afterCommit() {
+	if c.state == stateLeader && !c.committedConf().conf.IsVoter(c.id) && c.committedConf().index > 0 {
+		c.becomeFollower(c.term, "")
+	}
+}
+
+// Propose appends a command (or another entry type) on the leader and
+// returns its index and term.
+func (c *Core) Propose(typ LogType, move data Vec[byte]) (uint64, uint64, error) {
+	if c.state != stateLeader {
+		return 0, 0, ErrNotLeader
+	}
+	if c.leadTransferee != "" {
+		return 0, 0, ErrLeadershipTransferInProgress
+	}
+	if typ == LogConfiguration {
+		if c.latest().index > c.committed {
+			return 0, 0, ErrConfigurationChanging
+		}
+	}
+	c.appendEntries(Vec[Log]{Log{Type: typ, Data: move data}})
+	return c.lastIndex(), c.term, nil
+}
+
+// ProposeConfiguration appends a new membership; only one change may be
+// uncommitted at a time.
+func (c *Core) ProposeConfiguration(conf *const Configuration) (uint64, uint64, error) {
+	return c.Propose(LogConfiguration, EncodeConfiguration(conf))
+}
+
+// TransferLeadership hands leadership to a voter: the leader brings it up
+// to date and tells it to campaign at once. Proposals are refused until
+// the transfer ends (or times out after ElectionTick ticks).
+func (c *Core) TransferLeadership(to ServerID) error {
+	if c.state != stateLeader {
+		return ErrNotLeader
+	}
+	if to == c.id {
+		return nil
+	}
+	if !c.latest().conf.IsVoter(to) {
+		return ErrUnknownServer
+	}
+	c.leadTransferee = to
+	c.electionElapsed = 0
+	caughtUp := false
+	if p := &c.prs[to]; p != nil {
+		caughtUp = p.match == c.lastIndex()
+	}
+	if caughtUp {
+		c.send(Message{Type: MsgTimeoutNow, To: to})
+	} else {
+		c.sendAppend(to)
+	}
+	return nil
+}
+
+// ReportUnreachable tells the leader a message to id was lost.
+func (c *Core) ReportUnreachable(id ServerID) {
+	if p := &c.prs[id]; p != nil {
+		if p.state == progressReplicate {
+			p.state = progressProbe
+			p.next = p.match + 1
+			p.inflight.Clear()
+		}
+	}
+}
+
+// ReportSnapshot tells the leader whether sending the snapshot to id
+// worked; either way the follower is probed again.
+func (c *Core) ReportSnapshot(id ServerID, ok bool) {
+	if p := &c.prs[id]; p != nil {
+		if p.state != progressSnapshot {
+			return
+		}
+		next := p.match + 1
+		if ok && p.pendingSnapshot+1 > next {
+			next = p.pendingSnapshot + 1
+		}
+		p.state = progressProbe
+		p.pendingSnapshot = 0
+		p.next = next
+		p.paused = true
+	}
+}
+
+// Compact records a local snapshot (meta) and drops the entries up to
+// upTo (at most meta.Index, and already applied).
+func (c *Core) Compact(upTo uint64, meta *const SnapshotMeta) {
+	if meta.Index > c.snap.Index {
+		c.snap = meta.clone()
+	}
+	if upTo > c.applied {
+		upTo = c.applied
+	}
+	if upTo <= c.offset {
+		return
+	}
+	t, _ := c.termAt(upTo)
+	c.base = confAt{index: c.confAtIndex(upTo).index, conf: c.confAtIndex(upTo).conf.Clone()}
+	n := int(upTo - c.offset)
+	var rest Vec[Log]
+	for k := n; k < len(c.entries); k++ {
+		rest = append(rest, mem.Take(&c.entries[k]))
+	}
+	c.entries = move rest
+	c.offset, c.offsetTerm = upTo, t
+	for len(c.confs) > 0 && c.confs[0].index <= upTo {
+		c.confs.Remove(0)
+	}
+}
+
+// ---- Ready ----
+
+func (c *const Core) softState() RaftState {
+	switch c.state {
+	case stateLeader:
+		return Leader
+	case stateCandidate, statePreCandidate:
+		return Candidate
+	}
+	return Follower
+}
+
+// HasReady reports whether Ready has anything.
+func (c *const Core) HasReady() bool {
+	return len(c.msgs) > 0 || c.pendingSnap != nil || c.unstable <= c.lastIndex() || c.applied < c.committed ||
+		c.term != c.prevHard.Term || c.vote != c.prevHard.Vote || c.lead != c.prevLead || c.softState() != c.prevState
+}
+
+// Ready takes what the driver has to do now (see Ready). The driver must
+// do all of it before the next Step, Tick or Propose.
+func (c *Core) Ready() Ready {
+	var rd Ready
+	hs := HardState{Term: c.term, Vote: c.vote, Commit: c.committed}
+	rd.HardStateChanged = hs.Term != c.prevHard.Term || hs.Vote != c.prevHard.Vote
+	rd.HardState = hs
+	c.prevHard = hs
+	rd.Snapshot = mem.Take(&c.pendingSnap)
+	if c.unstable <= c.lastIndex() {
+		rd.Entries = c.entriesFrom(c.unstable, c.lastIndex())
+		c.unstable = c.lastIndex() + 1
+	}
+	rd.Messages = mem.Replace(&c.msgs, Vec[Message]{})
+	if c.applied < c.committed {
+		rd.Committed = c.entriesFrom(c.applied+1, c.committed)
+		c.applied = c.committed
+	}
+	st := c.softState()
+	rd.SoftChanged = c.lead != c.prevLead || st != c.prevState
+	rd.Lead, rd.State = c.lead, st
+	c.prevLead, c.prevState = c.lead, st
+	return move rd
+}
+
+// ---- status ----
+
+// Term is the current term.
+func (c *const Core) Term() uint64 { return c.term }
+
+// Lead is the known leader, "" when none.
+func (c *const Core) Lead() ServerID { return c.lead }
+
+// State is the role.
+func (c *const Core) State() RaftState { return c.softState() }
+
+// LastIndex is the index of the last entry.
+func (c *const Core) LastIndex() uint64 { return c.lastIndex() }
+
+// CommitIndex is the commit index.
+func (c *const Core) CommitIndex() uint64 { return c.committed }
+
+// Applied is the last entry handed out for applying.
+func (c *const Core) Applied() uint64 { return c.applied }
+
+// FirstIndex is the first entry still in the log.
+func (c *const Core) FirstIndex() uint64 { return c.offset + 1 }
+
+// SnapshotMeta is the latest snapshot's description.
+func (c *const Core) SnapshotMeta() *const SnapshotMeta { return &c.snap }
+
+// Configuration is the latest configuration (in force once appended) and
+// the index of its entry.
+func (c *const Core) Configuration() (Configuration, uint64) {
+	l := c.latest()
+	return l.conf.Clone(), l.index
+}
+
+// CommittedConfiguration is the latest committed configuration.
+func (c *const Core) CommittedConfiguration() (Configuration, uint64) {
+	l := c.committedConf()
+	return l.conf.Clone(), l.index
+}
+
+// ConfigurationAt is the configuration in force at entry i.
+func (c *const Core) ConfigurationAt(i uint64) (Configuration, uint64) {
+	l := c.confAtIndex(i)
+	return l.conf.Clone(), l.index
+}
+
+// Entry returns a copy of entry i, nil when it is not in the log.
+func (c *const Core) Entry(i uint64) ?Log {
+	if i <= c.offset || i > c.lastIndex() {
+		return nil
+	}
+	return c.entries[i-c.offset-1].clone()
+}
+
+// TermAt is the term of entry i (false when compacted or past the end).
+func (c *const Core) TermAt(i uint64) (uint64, bool) { return c.termAt(i) }
+
+// LeadTransferee is the target of a leadership transfer in progress.
+func (c *const Core) LeadTransferee() ServerID { return c.leadTransferee }
+
+// Match is a follower's match index as the leader knows it (0 when
+// unknown or not leader).
+func (c *const Core) Match(id ServerID) uint64 {
+	if c.state != stateLeader {
+		return 0
+	}
+	if p := &c.prs[id]; p != nil {
+		return p.match
+	}
+	return 0
+}

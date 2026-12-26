@@ -1,0 +1,1217 @@
+package raft
+
+import (
+	"bytes"
+	"errors"
+	"mem"
+	"os"
+	"path/filepath"
+	"queue"
+	"strconv"
+	"sync"
+	"thread"
+	"time"
+)
+
+// Config configures a Raft (hashicorp/raft's Config, reduced to what this
+// implementation uses).
+type Config struct {
+	// LocalID is this server's ID; it must be unique in the cluster.
+	LocalID ServerID
+	// HeartbeatTimeout: a leader sends heartbeats ten times per
+	// HeartbeatTimeout (one tick is HeartbeatTimeout/10).
+	HeartbeatTimeout time.Duration
+	// ElectionTimeout: a follower that has not heard from a leader for
+	// ElectionTimeout to twice that campaigns; with CheckQuorum a leader
+	// that has not heard from a quorum for as long steps down.
+	ElectionTimeout time.Duration
+	// LeaderLeaseTimeout and CommitTimeout are accepted for compatibility
+	// and not used (the lease is ElectionTimeout, commits are not batched
+	// by time).
+	LeaderLeaseTimeout time.Duration
+	CommitTimeout      time.Duration
+	// SnapshotInterval is how often the leader and followers check whether
+	// SnapshotThreshold entries were applied since the last snapshot; if so
+	// they take one and compact the log, keeping TrailingLogs entries.
+	SnapshotInterval  time.Duration
+	SnapshotThreshold uint64
+	TrailingLogs      uint64
+	// MaxAppendEntries caps the entries in one append message.
+	MaxAppendEntries int
+	// PreVote and CheckQuorum (on by default; see CoreConfig).
+	DisablePreVote     bool
+	DisableCheckQuorum bool
+	// NotifyCh, when set, gets true when this server becomes leader and
+	// false when it stops being leader. It is sent with TrySend: a full
+	// queue loses the notification instead of stalling raft (hashicorp
+	// blocks).
+	NotifyCh ?queue.Queue[bool]
+	// SnapshotRetain is how many snapshots are kept (default 2).
+	SnapshotRetain int
+	// SegmentBytes is the WAL segment size (default 64 MiB).
+	SegmentBytes int64
+	// Seed seeds the election timeout randomization (0: from the clock).
+	Seed uint64
+}
+
+// DefaultConfig returns hashicorp/raft's defaults.
+func DefaultConfig() Config {
+	return Config{
+		HeartbeatTimeout:   1000 * time.Millisecond,
+		ElectionTimeout:    1000 * time.Millisecond,
+		LeaderLeaseTimeout: 500 * time.Millisecond,
+		CommitTimeout:      50 * time.Millisecond,
+		SnapshotInterval:   120 * time.Second,
+		SnapshotThreshold:  8192,
+		TrailingLogs:       10240,
+		MaxAppendEntries:   64,
+		SnapshotRetain:     2,
+	}
+}
+
+func (c *const Config) tick() time.Duration {
+	t := c.HeartbeatTimeout / 10
+	if e := c.ElectionTimeout / 10; e < t {
+		t = e
+	}
+	if t < 2*time.Millisecond {
+		t = 2 * time.Millisecond
+	}
+	return t
+}
+
+// ---- events ----
+
+type applyResult struct {
+	index    uint64
+	response error
+	err      error
+}
+
+const (
+	changeAddVoter = iota
+	changeAddNonvoter
+	changeDemote
+	changeRemove
+)
+
+type changeReq struct {
+	kind int
+	id   ServerID
+	addr ServerAddress
+	resp queue.Queue[error]
+}
+
+type event enum {
+	Msg      Message
+	PeerAddr struct {
+		id   ServerID
+		addr ServerAddress
+	}
+	Unreachable ServerID
+	SnapStatus  struct {
+		id ServerID
+		ok bool
+	}
+	Propose struct {
+		typ  LogType
+		data Vec[byte]
+		resp queue.Queue[applyResult]
+	}
+	Change   changeReq
+	Transfer struct {
+		id   ServerID
+		resp queue.Queue[error]
+	}
+	SnapshotDone struct {
+		meta SnapshotMeta
+		err  error
+		resp ?queue.Queue[error]
+	}
+	UserSnapshot queue.Queue[error]
+	LastCommand  struct {
+		upTo uint64
+		resp queue.Queue[uint64]
+	}
+	Stop
+}
+
+type applyItem enum {
+	Entry struct {
+		log    Log
+		resp   ?queue.Queue[applyResult]
+		change ?queue.Queue[error]
+	}
+	Restore struct {
+		meta SnapshotMeta
+		data Vec[byte]
+	}
+	Snap ?queue.Queue[error]
+	Halt
+}
+
+// ---- shared status ----
+
+type status struct {
+	state        RaftState
+	term         uint64
+	leader       ServerID
+	leaderAddr   ServerAddress
+	lastIndex    uint64
+	commitIndex  uint64
+	appliedIndex uint64
+	conf         Configuration
+	confIndex    uint64
+	lastSnap     uint64
+	lastSnapTerm uint64
+	shutdown     bool
+}
+
+type control struct {
+	loop ?thread.Handle
+	done bool
+}
+
+// Raft is a running server. It is a handle: copies refer to the same
+// server and may be used from any thread.
+type Raft struct {
+	id    ServerID
+	addr  ServerAddress
+	inbox queue.Queue[event]
+	st    sync.Mutex[status]
+	ctl   sync.Mutex[control]
+}
+
+func dirs(dir string) (string, string) {
+	return filepath.Join(dir, "wal"), filepath.Join(dir, "snapshots")
+}
+
+// stored is what a server directory holds, reconciled.
+type stored struct {
+	hard       HardState
+	meta       SnapshotMeta
+	data       Vec[byte]
+	hasSnap    bool
+	entries    Vec[Log]
+	offsetTerm uint64
+}
+
+func load(dir string, segBytes int64, retain int) (wal, stored, error) {
+	walDir, snapDir := dirs(dir)
+	if err := os.MkdirAll(snapDir, 0o755); err != nil {
+		return _, _, err
+	}
+	hs, err := readHardState(dir)
+	if err != nil {
+		return _, _, err
+	}
+	snaps := snapshotStore{dir: snapDir, retain: retain}
+	meta, data, hasSnap := snaps.latest()
+	w, c, werr := openWAL(walDir, segBytes)
+	if werr != nil {
+		return _, _, werr
+	}
+	var st stored
+	st.hard = hs
+	S := meta.Index
+	keep := true
+	if c.last() < S {
+		keep = false
+	} else if c.offset > S {
+		return _, _, ErrCorrupt
+	} else if t, ok := c.termAt(S); ok && t != meta.Term {
+		// Entries from before a snapshot the leader sent: they may
+		// disagree with it.
+		keep = false
+	} else if !ok && S > 0 {
+		keep = false
+	}
+	if !keep {
+		// Start the log over after the snapshot, so new entries do not
+		// follow a stale tail on disk.
+		if rerr := w.reset(S, meta.Term); rerr != nil {
+			return _, _, rerr
+		}
+	}
+	if keep {
+		st.entries = move c.entries
+		if c.offset != S {
+			st.offsetTerm = c.offsetTerm
+		}
+	}
+	if c.offset > 0 && keep && c.offset < S && !c.offsetTermKnown {
+		// The term before the first entry is unknown: start at the second.
+		if len(st.entries) > 0 {
+			first := st.entries.Remove(0)
+			st.offsetTerm = first.Term
+		}
+	}
+	st.meta = move meta
+	st.data = move data
+	st.hasSnap = hasSnap
+	return move w, move st, nil
+}
+
+// HasExistingState reports whether dir holds raft state: a term, log
+// entries or a snapshot.
+func HasExistingState(dir string) (bool, error) {
+	w, st, err := load(dir, 0, 2)
+	if err != nil {
+		return false, err
+	}
+	var ww wal = move w
+	ww.close()
+	return st.hard.Term > 0 || len(st.entries) > 0 || st.hasSnap, nil
+}
+
+// BootstrapCluster writes configuration as the first log entry of a new
+// cluster in dir. It fails with ErrCantBootstrap when dir has state.
+func BootstrapCluster(dir string, configuration *const Configuration) error {
+	has, err := HasExistingState(dir)
+	if err != nil {
+		return err
+	}
+	if has {
+		return ErrCantBootstrap
+	}
+	walDir, _ := dirs(dir)
+	w, _, werr := openWAL(walDir, 0)
+	if werr != nil {
+		return werr
+	}
+	ents := Vec[Log]{Log{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(configuration)}}
+	aerr := w.append(ents[:])
+	w.close()
+	if aerr != nil {
+		return aerr
+	}
+	hs := HardState{Term: 1}
+	return writeHardState(dir, &hs)
+}
+
+// NewRaft starts a server on dir (created if missing) with fsm and trans.
+// The FSM is first restored from the newest snapshot, if any; entries
+// after it are applied again as they are (re)committed.
+func NewRaft(cfg0 *const Config, move fsm Box[FSM], dir string, move trans Transport) (Raft, error) {
+	cfg := *cfg0
+	if cfg.LocalID == "" {
+		return _, errors.New("raft: LocalID is empty")
+	}
+	if cfg.SnapshotRetain <= 0 {
+		cfg.SnapshotRetain = 2
+	}
+	if cfg.HeartbeatTimeout <= 0 {
+		cfg.HeartbeatTimeout = time.Second
+	}
+	if cfg.ElectionTimeout <= 0 {
+		cfg.ElectionTimeout = time.Second
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return _, err
+	}
+	w, st, err := load(dir, cfg.SegmentBytes, cfg.SnapshotRetain)
+	if err != nil {
+		return _, err
+	}
+	if st.hasSnap {
+		r := bytes.NewReader(st.data[:])
+		if rerr := fsm.Restore(&r); rerr != nil {
+			var ww wal = move w
+			ww.close()
+			return _, rerr
+		}
+	}
+	tick := cfg.tick()
+	electionTick := int(cfg.ElectionTimeout / tick)
+	if electionTick < 3 {
+		electionTick = 3
+	}
+	seed := cfg.Seed
+	if seed == 0 {
+		seed = uint64(time.Now().UnixNano())
+	}
+	core := NewCore(CoreConfig{ID: cfg.LocalID, ElectionTick: electionTick, HeartbeatTick: 1,
+		MaxEntriesPerMsg: cfg.MaxAppendEntries, PreVote: !cfg.DisablePreVote, CheckQuorum: !cfg.DisableCheckQuorum, Seed: seed},
+	CoreState{Hard: st.hard, Snapshot: st.meta.clone(), OffsetTerm: st.offsetTerm, Entries: move st.entries, Applied: st.meta.Index})
+
+	inbox := queue.New[event](4096)
+	r := Raft{id: cfg.LocalID, addr: trans.Addr(), inbox: inbox,
+		st:  sync.NewMutex[status](status{state: Follower}),
+		ctl: sync.NewMutex[control](control{})}
+	_, snapDir := dirs(dir)
+	snaps := snapshotStore{dir: snapDir, retain: cfg.SnapshotRetain}
+
+	tr, terr := startTransport(move trans, cfg.LocalID, inbox)
+	if terr != nil {
+		var ww wal = move w
+		ww.close()
+		return _, terr
+	}
+
+	// The apply thread.
+	applyQ := queue.New[applyItem](1 << 16)
+	ap := applier{fsm: move fsm, q: applyQ, inbox: inbox, st: r.st, snaps: snaps,
+		applied: st.meta.Index, appliedTerm: st.meta.Term, conf: st.meta.Configuration.Clone(),
+		confIndex: st.meta.ConfigurationIndex, lastSnap: st.meta.Index, busy: sync.NewMutex[bool](false)}
+	apHand := queue.New[applier](1)
+	apHand.Send(move ap)
+	apThread := thread.Spawn(Box(move func() {
+		a := apHand.Recv() ?? panic("raft: applier handoff")
+		a.run()
+	}))
+
+	lp := loop{cfg: cfg, dir: dir, core: move core, wal: move w, snaps: snaps, inbox: inbox, st: r.st,
+		applyQ: applyQ, applyThread: move apThread, tr: move tr, tick: tick,
+		pendingApply: map[uint64]pendingApply{}, pendingChange: map[uint64]pendingChange{},
+		learned: map[ServerID]ServerAddress{}, lastSnap: st.meta.Index, notify: cfg.NotifyCh}
+	lp.publish()
+	loopHand := queue.New[loop](1)
+	loopHand.Send(move lp)
+	h := thread.Spawn(Box(move func() {
+		l := loopHand.Recv() ?? panic("raft: loop handoff")
+		l.run()
+	}))
+	var hold ?thread.Handle = move h
+	r.ctl.With(func(c *control) { c.loop = mem.Take(&hold) })
+	return move r, nil
+}
+
+// ---- the raft loop ----
+
+type pendingApply struct {
+	term uint64
+	resp queue.Queue[applyResult]
+}
+
+type pendingChange struct {
+	term uint64
+	resp queue.Queue[error]
+}
+
+type loop struct {
+	cfg           Config
+	dir           string
+	core          Core
+	wal           wal
+	snaps         snapshotStore
+	inbox         queue.Queue[event]
+	st            sync.Mutex[status]
+	applyQ        queue.Queue[applyItem]
+	applyThread   ?thread.Handle
+	tr            transportRT
+	tick          time.Duration
+	pendingApply  map[uint64]pendingApply
+	pendingChange map[uint64]pendingChange
+	changes       Vec[changeReq]
+	transferResp  ?queue.Queue[error]
+	learned       map[ServerID]ServerAddress
+	lastSnap      uint64
+	snapBusy      bool
+	snapWaiters   Vec[queue.Queue[error]]
+	notify        ?queue.Queue[bool]
+	fatal         error
+}
+
+func (l *loop) run() {
+	next := time.Now().Add(l.tick)
+	nextSnapCheck := time.Now().Add(l.cfg.SnapshotInterval)
+	stopping := false
+	for !stopping {
+		wait := time.Until(next)
+		if wait < 0 {
+			wait = 0
+		}
+		ev, ok := l.inbox.RecvTimeout(wait)
+		if ok {
+			if e := move ev; e != nil {
+				stopping = l.handle(move e)
+			}
+			// Batch what else is waiting, so one fsync covers it.
+			for k := 0; k < 256 && !stopping; k++ {
+				more := l.inbox.TryRecv()
+				if more == nil {
+					break
+				}
+				stopping = l.handle(move more)
+			}
+		}
+		now := time.Now()
+		for n := 0; !now.Before(next) && n < 10; n++ {
+			l.core.Tick()
+			next = next.Add(l.tick)
+		}
+		if !now.Before(next) {
+			next = now.Add(l.tick)
+		}
+		if l.cfg.SnapshotInterval > 0 && !now.Before(nextSnapCheck) {
+			nextSnapCheck = now.Add(l.cfg.SnapshotInterval)
+			l.maybeSnapshot()
+		}
+		l.proposeChanges()
+		if l.core.HasReady() {
+			if err := l.ready(); err != nil {
+				// A disk that cannot be written: stop serving.
+				l.fatal = err
+				stopping = true
+			}
+		}
+		l.publish()
+	}
+	l.shutdown()
+}
+
+func (l *loop) handle(move e event) bool {
+	switch x := (move e).(type) {
+	case Msg:
+		l.core.Step(move x)
+	case PeerAddr:
+		l.learned[x.id] = x.addr
+	case Unreachable:
+		l.core.ReportUnreachable(x)
+	case SnapStatus:
+		l.core.ReportSnapshot(x.id, x.ok)
+	case Propose:
+		idx, term, err := l.core.Propose(x.typ, move x.data)
+		if err != nil {
+			_ = x.resp.TrySend(applyResult{err: err})
+		} else {
+			l.pendingApply[idx] = pendingApply{term: term, resp: x.resp}
+		}
+	case Change:
+		if l.core.State() != Leader {
+			_ = x.resp.TrySend(ErrNotLeader)
+		} else {
+			l.changes = append(l.changes, move x)
+		}
+	case Transfer:
+		if err := l.core.TransferLeadership(x.id); err != nil {
+			_ = x.resp.TrySend(err)
+		} else if l.core.State() == Leader && l.core.LeadTransferee() != "" {
+			if old := l.transferResp; old != nil {
+				_ = old.TrySend(ErrLeadershipTransferInProgress)
+			}
+			l.transferResp = x.resp
+		} else {
+			_ = x.resp.TrySend(nil)
+		}
+	case SnapshotDone:
+		l.snapBusy = false
+		if x.err == nil {
+			l.compact(&x.meta)
+		}
+		if x.resp != nil {
+			_ = x.resp.TrySend(x.err)
+		}
+		for len(l.snapWaiters) > 0 {
+			w := l.snapWaiters.Remove(0)
+			_ = w.TrySend(x.err)
+		}
+	case UserSnapshot:
+		if l.snapBusy {
+			l.snapWaiters = append(l.snapWaiters, x)
+		} else {
+			l.snapBusy = true
+			l.applyQ.Send(applyItem.Snap(x))
+		}
+	case LastCommand:
+		_ = x.resp.TrySend(l.lastCommandIndex(x.upTo))
+	case Stop:
+		return true
+	}
+	return false
+}
+
+func (l *loop) maybeSnapshot() {
+	if l.snapBusy || l.cfg.SnapshotThreshold == 0 {
+		return
+	}
+	if l.core.Applied() >= l.lastSnap+l.cfg.SnapshotThreshold {
+		l.snapBusy = true
+		l.applyQ.Send(applyItem.Snap(nil))
+	}
+}
+
+func (l *loop) compact(meta *const SnapshotMeta) {
+	if meta.Index > l.lastSnap {
+		l.lastSnap = meta.Index
+	}
+	upTo := uint64(0)
+	if meta.Index > l.cfg.TrailingLogs {
+		upTo = meta.Index - l.cfg.TrailingLogs
+	}
+	l.core.Compact(upTo, meta)
+	if upTo > 0 {
+		l.wal.compact(l.core.FirstIndex() - 1)
+	}
+}
+
+// lastCommandIndex is the last LogCommand at or below upTo (see
+// Raft.LastCommandIndex).
+func (l *const loop) lastCommandIndex(upTo uint64) uint64 {
+	const scanLimit = 64
+	for i := upTo; i > 0 && upTo-i < scanLimit; i-- {
+		e := l.core.Entry(i)
+		if e == nil {
+			return 0
+		}
+		if e.Type == LogCommand {
+			return i
+		}
+	}
+	if upTo < scanLimit {
+		return 0
+	}
+	return upTo
+}
+
+// proposeChanges proposes the next queued membership change once the
+// previous one has committed.
+func (l *loop) proposeChanges() {
+	for len(l.changes) > 0 {
+		if l.core.State() != Leader {
+			for len(l.changes) > 0 {
+				c := l.changes.Remove(0)
+				_ = c.resp.TrySend(ErrNotLeader)
+			}
+			return
+		}
+		_, ci := l.core.Configuration()
+		if ci > l.core.CommitIndex() {
+			return
+		}
+		c := l.changes.Remove(0)
+		conf, _ := l.core.Configuration()
+		next, changed := applyChange(&conf, &c)
+		if !changed {
+			_ = c.resp.TrySend(nil)
+			continue
+		}
+		idx, term, err := l.core.ProposeConfiguration(&next)
+		if err != nil {
+			_ = c.resp.TrySend(err)
+			continue
+		}
+		l.pendingChange[idx] = pendingChange{term: term, resp: c.resp}
+	}
+}
+
+func applyChange(conf *const Configuration, c *const changeReq) (Configuration, bool) {
+	var out Configuration
+	found := false
+	changed := false
+	for _, s := range conf.Servers {
+		if s.ID != c.id {
+			out.Servers = append(out.Servers, s)
+			continue
+		}
+		found = true
+		switch c.kind {
+		case changeAddVoter:
+			if s.Suffrage != Voter || s.Address != c.addr {
+				changed = true
+			}
+			out.Servers = append(out.Servers, Server{Suffrage: Voter, ID: c.id, Address: c.addr})
+		case changeAddNonvoter:
+			// hashicorp: adding a voter as a nonvoter keeps it a voter.
+			suf := s.Suffrage
+			if s.Address != c.addr {
+				changed = true
+			}
+			out.Servers = append(out.Servers, Server{Suffrage: suf, ID: c.id, Address: c.addr})
+		case changeDemote:
+			if s.Suffrage != Nonvoter {
+				changed = true
+			}
+			out.Servers = append(out.Servers, Server{Suffrage: Nonvoter, ID: s.ID, Address: s.Address})
+		case changeRemove:
+			changed = true
+		}
+	}
+	if !found {
+		switch c.kind {
+		case changeAddVoter:
+			out.Servers = append(out.Servers, Server{Suffrage: Voter, ID: c.id, Address: c.addr})
+			changed = true
+		case changeAddNonvoter:
+			out.Servers = append(out.Servers, Server{Suffrage: Nonvoter, ID: c.id, Address: c.addr})
+			changed = true
+		}
+	}
+	return move out, changed
+}
+
+func (l *const loop) addrOf(id ServerID) ServerAddress {
+	conf, _ := l.core.Configuration()
+	if s := conf.find(id); s != nil {
+		return s.Address
+	}
+	return l.learned[id]
+}
+
+// ready does what Core asks: persist, send, apply.
+func (l *loop) ready() error {
+	rd := l.core.Ready()
+	if rs := mem.Take(&rd.Snapshot); rs != nil {
+		var snap ReceivedSnapshot = move rs
+		if err := l.snaps.save(&snap.Meta, snap.Data[:]); err != nil {
+			return err
+		}
+		if err := l.wal.reset(snap.Meta.Index, snap.Meta.Term); err != nil {
+			return err
+		}
+		l.lastSnap = snap.Meta.Index
+		// Applies queued before it are superseded but harmless (the restore
+		// replaces their effect); later ones follow it.
+		l.applyQ.Send(applyItem.Restore{meta: move snap.Meta, data: move snap.Data})
+	}
+	if rd.HardStateChanged {
+		if err := writeHardState(l.dir, &rd.HardState); err != nil {
+			return err
+		}
+	}
+	if err := l.wal.append(rd.Entries[:]); err != nil {
+		return err
+	}
+	for len(rd.Messages) > 0 {
+		m := rd.Messages.Remove(0)
+		if m.Type == MsgSnap {
+			meta, data, ok := l.snaps.latest()
+			if !ok || m.Snapshot == nil || meta.Index != m.Snapshot.Index {
+				l.core.ReportSnapshot(m.To, false)
+				continue
+			}
+			m.SnapshotData = move data
+		}
+		addr := l.addrOf(m.To)
+		if addr == "" {
+			if m.Type == MsgSnap {
+				l.core.ReportSnapshot(m.To, false)
+			}
+			continue
+		}
+		l.tr.send(move m, addr)
+	}
+	for len(rd.Committed) > 0 {
+		e := rd.Committed.Remove(0)
+		var resp ?queue.Queue[applyResult]
+		var change ?queue.Queue[error]
+		if p := l.pendingApply.Take(e.Index); p != nil {
+			if p.term == e.Term {
+				resp = p.resp
+			} else {
+				_ = p.resp.TrySend(applyResult{err: ErrLeadershipLost})
+			}
+		}
+		if p := l.pendingChange.Take(e.Index); p != nil {
+			if p.term == e.Term {
+				change = p.resp
+			} else {
+				_ = p.resp.TrySend(ErrLeadershipLost)
+			}
+		}
+		l.applyQ.Send(applyItem.Entry{log: move e, resp: resp, change: change})
+	}
+	if rd.SoftChanged {
+		if rd.State != Leader {
+			l.failPending(ErrLeadershipLost)
+		}
+		if l.notify != nil {
+			_ = l.notify.TrySend(rd.State == Leader)
+		}
+	}
+	if tr := l.transferResp; tr != nil {
+		if l.core.State() != Leader {
+			_ = tr.TrySend(nil)
+			l.transferResp = nil
+		} else if l.core.LeadTransferee() == "" {
+			_ = tr.TrySend(errors.New("raft: leadership transfer timed out"))
+			l.transferResp = nil
+		}
+	}
+	return nil
+}
+
+func (l *loop) failPending(err error) {
+	var idxs Vec[uint64]
+	for i, _ := range l.pendingApply {
+		idxs = append(idxs, i)
+	}
+	for _, i := range idxs {
+		if p := l.pendingApply.Take(i); p != nil {
+			_ = p.resp.TrySend(applyResult{err: err})
+		}
+	}
+	idxs.Clear()
+	for i, _ := range l.pendingChange {
+		idxs = append(idxs, i)
+	}
+	for _, i := range idxs {
+		if p := l.pendingChange.Take(i); p != nil {
+			_ = p.resp.TrySend(err)
+		}
+	}
+	for len(l.changes) > 0 {
+		c := l.changes.Remove(0)
+		_ = c.resp.TrySend(err)
+	}
+}
+
+// publish copies what the API reads into the shared status.
+func (l *const loop) publish() {
+	conf, ci := l.core.Configuration()
+	lead := l.core.Lead()
+	leadAddr := ServerAddress("")
+	if lead != "" {
+		leadAddr = l.addrOf(lead)
+	}
+	term := l.core.Term()
+	state := l.core.State()
+	last := l.core.LastIndex()
+	commit := l.core.CommitIndex()
+	snapIdx := l.core.SnapshotMeta().Index
+	snapTerm := l.core.SnapshotMeta().Term
+	l.st.With(func(s *status) {
+		s.state = state
+		s.term = term
+		s.leader = lead
+		s.leaderAddr = leadAddr
+		s.lastIndex = last
+		s.commitIndex = commit
+		s.conf = conf.Clone()
+		s.confIndex = ci
+		s.lastSnap = snapIdx
+		s.lastSnapTerm = snapTerm
+	})
+}
+
+func (l *loop) shutdown() {
+	l.tr.stop()
+	l.failPending(ErrRaftShutdown)
+	if tr := l.transferResp; tr != nil {
+		_ = tr.TrySend(ErrRaftShutdown)
+		l.transferResp = nil
+	}
+	for len(l.snapWaiters) > 0 {
+		w := l.snapWaiters.Remove(0)
+		_ = w.TrySend(ErrRaftShutdown)
+	}
+	l.applyQ.Send(applyItem.Halt)
+	if h := mem.Take(&l.applyThread); h != nil {
+		var hh thread.Handle = move h
+		hh.Join()
+	}
+	l.applyQ.Close()
+	l.wal.close()
+	l.st.With(func(s *status) {
+		s.state = Shutdown
+		s.shutdown = true
+		s.leader = ""
+		s.leaderAddr = ""
+	})
+	l.inbox.Close()
+	// Requests that raced the close get their answer.
+	for {
+		ev := l.inbox.TryRecv()
+		if ev == nil {
+			break
+		}
+		switch x := (move ev).(type) {
+		case Propose:
+			_ = x.resp.TrySend(applyResult{err: ErrRaftShutdown})
+		case Change:
+			_ = x.resp.TrySend(ErrRaftShutdown)
+		case Transfer:
+			_ = x.resp.TrySend(ErrRaftShutdown)
+		case UserSnapshot:
+			_ = x.TrySend(ErrRaftShutdown)
+		case LastCommand:
+			_ = x.resp.TrySend(0)
+		default:
+		}
+	}
+}
+
+// ---- the apply thread ----
+
+type applier struct {
+	fsm         Box[FSM]
+	q           queue.Queue[applyItem]
+	inbox       queue.Queue[event]
+	st          sync.Mutex[status]
+	snaps       snapshotStore
+	applied     uint64
+	appliedTerm uint64
+	conf        Configuration
+	confIndex   uint64
+	lastSnap    uint64
+	busy        sync.Mutex[bool]
+	persisters  Vec[thread.Handle]
+}
+
+func (a *applier) run() {
+	for {
+		item := a.q.Recv()
+		if item == nil {
+			break
+		}
+		switch x := (move item).(type) {
+		case Entry:
+			a.apply(&x.log, x.resp, x.change)
+		case Restore:
+			r := bytes.NewReader(x.data[:])
+			if err := a.fsm.Restore(&r); err != nil {
+				panic("raft: restoring a snapshot from the leader failed: " + err.Error())
+			}
+			a.applied, a.appliedTerm = x.meta.Index, x.meta.Term
+			a.conf = x.meta.Configuration.Clone()
+			a.confIndex = x.meta.ConfigurationIndex
+			a.lastSnap = x.meta.Index
+		case Snap:
+			a.snapshot(x)
+		case Halt:
+			for len(a.persisters) > 0 {
+				h := a.persisters.Remove(0)
+				h.Join()
+			}
+			return
+		}
+		applied := a.applied
+		a.st.With(func(s *status) { s.appliedIndex = applied })
+	}
+}
+
+func (a *applier) apply(l *const Log, resp ?queue.Queue[applyResult], change ?queue.Queue[error]) {
+	if l.Index <= a.applied {
+		// Covered by a snapshot restored meanwhile.
+		if resp != nil {
+			_ = resp.TrySend(applyResult{index: l.Index})
+		}
+		if change != nil {
+			_ = change.TrySend(nil)
+		}
+		return
+	}
+	var res error
+	switch l.Type {
+	case LogCommand:
+		res = a.fsm.Apply(l)
+	case LogConfiguration:
+		if c, err := DecodeConfiguration(l.Data[:]); err == nil {
+			a.conf = move c
+			a.confIndex = l.Index
+		}
+	default:
+	}
+	a.applied, a.appliedTerm = l.Index, l.Term
+	if resp != nil {
+		_ = resp.TrySend(applyResult{index: l.Index, response: res})
+	}
+	if change != nil {
+		_ = change.TrySend(nil)
+	}
+}
+
+type persistJob struct {
+	snap Box[FSMSnapshot]
+	meta SnapshotMeta
+	resp ?queue.Queue[error]
+}
+
+func (a *applier) snapshot(resp ?queue.Queue[error]) {
+	if a.applied == a.lastSnap || a.applied == 0 {
+		a.inbox.TrySend(event.SnapshotDone{meta: SnapshotMeta{}, err: ErrNothingNewToSnapshot, resp: resp})
+		return
+	}
+	s, err := a.fsm.Snapshot()
+	if err != nil {
+		_ = a.inbox.TrySend(event.SnapshotDone{meta: SnapshotMeta{}, err: err, resp: resp})
+		return
+	}
+	meta := SnapshotMeta{Index: a.applied, Term: a.appliedTerm, Configuration: a.conf.Clone(), ConfigurationIndex: a.confIndex}
+	a.lastSnap = a.applied
+	hand := queue.New[persistJob](1)
+	hand.Send(persistJob{snap: move s, meta: move meta, resp: resp})
+	snaps := a.snaps
+	inbox := a.inbox
+	h := thread.Spawn(Box(move func() {
+		job := hand.Recv() ?? panic("raft: persist handoff")
+		persist(move job, &snaps, inbox)
+	}))
+	// Join the finished ones now and then.
+	a.persisters = append(a.persisters, move h)
+}
+
+func persist(move job persistJob, snaps *const snapshotStore, inbox queue.Queue[event]) {
+	sink, err := snaps.create(&job.meta)
+	if err != nil {
+		job.snap.Release()
+		_ = inbox.TrySend(event.SnapshotDone{meta: move job.meta, err: err, resp: job.resp})
+		return
+	}
+	perr := job.snap.Persist(&sink)
+	job.snap.Release()
+	if perr != nil {
+		_ = sink.Cancel()
+	} else if !sink.closed {
+		perr = sink.Close()
+	} else if sink.err != nil {
+		perr = sink.err
+	}
+	_ = inbox.TrySend(event.SnapshotDone{meta: move job.meta, err: perr, resp: job.resp})
+}
+
+// ---- the API ----
+
+func (r *const Raft) post(move ev event) error {
+	if back := r.inbox.TrySend(move ev); back != nil {
+		// Full or closed: wait a little for room unless it is closed.
+		for i := 0; i < 1000; i++ {
+			if r.isShutdown() {
+				return ErrRaftShutdown
+			}
+			time.Sleep(time.Millisecond)
+			b2 := move back
+			back = r.inbox.TrySend(move b2 ?? panic("raft: event"))
+			if back == nil {
+				return nil
+			}
+		}
+		return ErrEnqueueTimeout
+	}
+	return nil
+}
+
+func (r *const Raft) isShutdown() bool {
+	v := false
+	r.st.With(func(s *status) { v = s.shutdown })
+	return v
+}
+
+func waitFor[T Sendable & Owned](q *const queue.Queue[T], timeout time.Duration) (?T, bool) {
+	if timeout <= 0 {
+		v := q.Recv()
+		ok := v != nil
+		return move v, ok
+	}
+	return q.RecvTimeout(timeout)
+}
+
+// Apply proposes data as a LogCommand and waits until it is applied,
+// returning the FSM's response. timeout bounds the whole wait (0: no
+// bound); on ErrEnqueueTimeout the entry may still commit later.
+func (r *const Raft) Apply(move data Vec[byte], timeout time.Duration) (error, error) {
+	return r.propose(LogCommand, move data, timeout)
+}
+
+func (r *const Raft) propose(typ LogType, move data Vec[byte], timeout time.Duration) (error, error) {
+	resp := queue.New[applyResult](1)
+	if err := r.post(event.Propose{typ: typ, data: move data, resp: resp}); err != nil {
+		return nil, err
+	}
+	v, ok := waitFor(&resp, timeout)
+	if !ok {
+		if r.isShutdown() {
+			return nil, ErrRaftShutdown
+		}
+		return nil, ErrEnqueueTimeout
+	}
+	res := v ?? panic("raft: result")
+	if res.err != nil {
+		return nil, res.err
+	}
+	return res.response, nil
+}
+
+// Barrier waits until every entry before it is applied (on the leader).
+func (r *const Raft) Barrier(timeout time.Duration) error {
+	_, err := r.propose(LogBarrier, Vec[byte]{}, timeout)
+	return err
+}
+
+func (r *const Raft) change(kind int, id ServerID, addr ServerAddress, timeout time.Duration) error {
+	resp := queue.New[error](1)
+	if err := r.post(event.Change(changeReq{kind: kind, id: id, addr: addr, resp: resp})); err != nil {
+		return err
+	}
+	v, ok := waitFor(&resp, timeout)
+	if !ok {
+		if r.isShutdown() {
+			return ErrRaftShutdown
+		}
+		return ErrEnqueueTimeout
+	}
+	return v ?? nil
+}
+
+// AddVoter adds a voter (or makes a member one, or updates its address)
+// and waits until the change commits. Leader only.
+func (r *const Raft) AddVoter(id ServerID, addr ServerAddress, timeout time.Duration) error {
+	return r.change(changeAddVoter, id, addr, timeout)
+}
+
+// AddNonvoter adds a member that receives the log without voting (a voter
+// stays a voter). Leader only.
+func (r *const Raft) AddNonvoter(id ServerID, addr ServerAddress, timeout time.Duration) error {
+	return r.change(changeAddNonvoter, id, addr, timeout)
+}
+
+// DemoteVoter makes a voter a nonvoter. Leader only.
+func (r *const Raft) DemoteVoter(id ServerID, timeout time.Duration) error {
+	return r.change(changeDemote, id, "", timeout)
+}
+
+// RemoveServer removes a member. Removing the leader itself makes it step
+// down once the change commits. Leader only.
+func (r *const Raft) RemoveServer(id ServerID, timeout time.Duration) error {
+	return r.change(changeRemove, id, "", timeout)
+}
+
+// LeadershipTransferToServer hands leadership to id and waits until this
+// server has stepped down (or the transfer timed out). Leader only.
+func (r *const Raft) LeadershipTransferToServer(id ServerID, timeout time.Duration) error {
+	resp := queue.New[error](1)
+	if err := r.post(event.Transfer{id: id, resp: resp}); err != nil {
+		return err
+	}
+	v, ok := waitFor(&resp, timeout)
+	if !ok {
+		return ErrEnqueueTimeout
+	}
+	return v ?? nil
+}
+
+// Snapshot takes a snapshot now and waits until it is on disk and the log
+// is compacted.
+func (r *const Raft) Snapshot(timeout time.Duration) error {
+	resp := queue.New[error](1)
+	if err := r.post(event.UserSnapshot(resp)); err != nil {
+		return err
+	}
+	v, ok := waitFor(&resp, timeout)
+	if !ok {
+		return ErrEnqueueTimeout
+	}
+	return v ?? nil
+}
+
+// LastCommandIndex is the index of the last LogCommand entry at or below
+// upTo: the last entry an FSM applies (a term's no-op and configuration
+// entries never reach it). It looks back at most 64 entries and answers
+// upTo past them; an entry compacted away answers 0.
+func (r *const Raft) LastCommandIndex(upTo uint64) uint64 {
+	resp := queue.New[uint64](1)
+	if err := r.post(event.LastCommand{upTo: upTo, resp: resp}); err != nil {
+		return 0
+	}
+	v, _ := resp.RecvTimeout(10 * time.Second)
+	return v ?? 0
+}
+
+// State is this server's role.
+func (r *const Raft) State() RaftState {
+	var s RaftState
+	r.st.With(func(st *status) { s = st.state })
+	return s
+}
+
+// Leader returns the leader's address and ID, both empty when unknown.
+func (r *const Raft) Leader() (ServerAddress, ServerID) {
+	var a ServerAddress
+	var id ServerID
+	r.st.With(func(st *status) { a, id = st.leaderAddr, st.leader })
+	return a, id
+}
+
+// CurrentTerm is the current term.
+func (r *const Raft) CurrentTerm() uint64 {
+	var v uint64
+	r.st.With(func(st *status) { v = st.term })
+	return v
+}
+
+// LastIndex is the index of the last log entry.
+func (r *const Raft) LastIndex() uint64 {
+	var v uint64
+	r.st.With(func(st *status) { v = st.lastIndex })
+	return v
+}
+
+// CommitIndex is the highest index known to be committed.
+func (r *const Raft) CommitIndex() uint64 {
+	var v uint64
+	r.st.With(func(st *status) { v = st.commitIndex })
+	return v
+}
+
+// AppliedIndex is the last index applied to the FSM.
+func (r *const Raft) AppliedIndex() uint64 {
+	var v uint64
+	r.st.With(func(st *status) { v = st.appliedIndex })
+	return v
+}
+
+// GetConfiguration returns the latest configuration (in force once
+// appended, possibly uncommitted) and its index. It is a copy.
+func (r *const Raft) GetConfiguration() (Configuration, uint64, error) {
+	var c Configuration
+	var idx uint64
+	down := false
+	r.st.With(func(st *status) {
+		c = st.conf.Clone()
+		idx = st.confIndex
+		down = st.shutdown
+	})
+	if down {
+		return _, 0, ErrRaftShutdown
+	}
+	return move c, idx, nil
+}
+
+// LocalID is this server's ID; LocalAddr its transport address.
+func (r *const Raft) LocalID() ServerID        { return r.id }
+func (r *const Raft) LocalAddr() ServerAddress { return r.addr }
+
+// Stats returns hashicorp-style statistics.
+func (r *const Raft) Stats() map[string]string {
+	out := map[string]string{}
+	r.st.With(func(st *status) {
+		out["state"] = st.state.String()
+		out["term"] = strconv.FormatUint(st.term, 10)
+		out["last_log_index"] = strconv.FormatUint(st.lastIndex, 10)
+		out["commit_index"] = strconv.FormatUint(st.commitIndex, 10)
+		out["applied_index"] = strconv.FormatUint(st.appliedIndex, 10)
+		out["last_snapshot_index"] = strconv.FormatUint(st.lastSnap, 10)
+		out["last_snapshot_term"] = strconv.FormatUint(st.lastSnapTerm, 10)
+		out["latest_configuration_index"] = strconv.FormatUint(st.confIndex, 10)
+		out["num_peers"] = strconv.Itoa(len(st.conf.Servers) - 1)
+		out["leader_id"] = string(st.leader)
+		out["leader_addr"] = string(st.leaderAddr)
+	})
+	return move out
+}
+
+// Shutdown stops the server: the transport, the raft loop and the apply
+// thread (it waits for snapshots being written). Requests pending or made
+// afterwards fail with ErrRaftShutdown. It is idempotent and may be called
+// from several threads at once.
+func (r *const Raft) Shutdown() error {
+	r.ctl.With(func(c *control) {
+		if c.done {
+			return
+		}
+		c.done = true
+		h := mem.Take(&c.loop)
+		if h == nil {
+			return
+		}
+		var hh thread.Handle = move h
+		for r.inbox.TrySend(event.Stop) != nil {
+			if r.isShutdown() {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		hh.Join()
+	})
+	return nil
+}

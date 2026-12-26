@@ -1,0 +1,222 @@
+package raft
+
+import (
+	"encoding/binary"
+	"errors"
+)
+
+// The binary encodings: varints and length-prefixed bytes. They are the
+// on-disk format (WAL records, the meta file, snapshot headers) and the wire
+// format (transport frames).
+
+var errCorrupt = errors.New("raft: corrupt encoding")
+
+func putUvarint(b *Vec[byte], x uint64) { *b = binary.AppendUvarint(move *b, x) }
+
+func putBytes(b *Vec[byte], p []const byte) {
+	putUvarint(b, uint64(len(p)))
+	*b = append(*b, p...)
+}
+
+func putString(b *Vec[byte], s string) { putBytes(b, []const byte(s)) }
+
+func putBool(b *Vec[byte], v bool) {
+	if v {
+		*b = append(*b, 1)
+	} else {
+		*b = append(*b, 0)
+	}
+}
+
+// decoder reads what the put functions wrote; the first failure sticks.
+type decoder struct {
+	b   []const byte
+	off int
+	err bool
+}
+
+func (d *decoder) uvarint() uint64 {
+	if d.err {
+		return 0
+	}
+	v, n := binary.Uvarint(d.b[d.off:])
+	if n <= 0 {
+		d.err = true
+		return 0
+	}
+	d.off += n
+	return v
+}
+
+func (d *decoder) bytes() Vec[byte] {
+	n := d.uvarint()
+	var out Vec[byte]
+	if d.err || n > uint64(len(d.b)-d.off) {
+		d.err = true
+		return move out
+	}
+	out = append(out, d.b[d.off:d.off+int(n)]...)
+	d.off += int(n)
+	return move out
+}
+
+func (d *decoder) str() string {
+	b := d.bytes()
+	return string(move b)
+}
+
+func (d *decoder) byte1() byte {
+	if d.err || d.off >= len(d.b) {
+		d.err = true
+		return 0
+	}
+	c := d.b[d.off]
+	d.off++
+	return c
+}
+
+func (d *decoder) boolean() bool { return d.byte1() != 0 }
+
+func (d *const decoder) done() bool { return !d.err && d.off == len(d.b) }
+
+func putConfiguration(b *Vec[byte], c *const Configuration) {
+	putUvarint(b, uint64(len(c.Servers)))
+	for i := 0; i < len(c.Servers); i++ {
+		s := &c.Servers[i]
+		putUvarint(b, uint64(s.Suffrage))
+		putString(b, string(s.ID))
+		putString(b, string(s.Address))
+	}
+}
+
+func (d *decoder) configuration() Configuration {
+	var c Configuration
+	n := d.uvarint()
+	if n > uint64(len(d.b)) {
+		d.err = true
+		return move c
+	}
+	for i := uint64(0); i < n && !d.err; i++ {
+		suf := ServerSuffrage(d.uvarint())
+		id := ServerID(d.str())
+		addr := ServerAddress(d.str())
+		c.Servers = append(c.Servers, Server{Suffrage: suf, ID: id, Address: addr})
+	}
+	return move c
+}
+
+// EncodeConfiguration is the payload of a LogConfiguration entry.
+func EncodeConfiguration(c *const Configuration) Vec[byte] {
+	var b Vec[byte]
+	putConfiguration(&b, c)
+	return move b
+}
+
+// DecodeConfiguration reads a LogConfiguration entry's payload.
+func DecodeConfiguration(data []const byte) (Configuration, error) {
+	d := decoder{b: data}
+	c := d.configuration()
+	if !d.done() {
+		return _, errCorrupt
+	}
+	return move c, nil
+}
+
+func putLog(b *Vec[byte], l *const Log) {
+	putUvarint(b, l.Index)
+	putUvarint(b, l.Term)
+	*b = append(*b, byte(l.Type))
+	putBytes(b, l.Data[:])
+}
+
+func (d *decoder) log() Log {
+	idx := d.uvarint()
+	term := d.uvarint()
+	typ := LogType(d.byte1())
+	data := d.bytes()
+	return Log{Index: idx, Term: term, Type: typ, Data: move data}
+}
+
+func putSnapshotMeta(b *Vec[byte], m *const SnapshotMeta) {
+	putUvarint(b, m.Index)
+	putUvarint(b, m.Term)
+	putUvarint(b, m.ConfigurationIndex)
+	putConfiguration(b, &m.Configuration)
+}
+
+func (d *decoder) snapshotMeta() SnapshotMeta {
+	idx := d.uvarint()
+	term := d.uvarint()
+	ci := d.uvarint()
+	c := d.configuration()
+	return SnapshotMeta{Index: idx, Term: term, ConfigurationIndex: ci, Configuration: move c}
+}
+
+func putHardState(b *Vec[byte], h *const HardState) {
+	putUvarint(b, h.Term)
+	putString(b, string(h.Vote))
+	putUvarint(b, h.Commit)
+}
+
+func (d *decoder) hardState() HardState {
+	t := d.uvarint()
+	v := ServerID(d.str())
+	c := d.uvarint()
+	return HardState{Term: t, Vote: v, Commit: c}
+}
+
+// EncodeMessage appends m's wire form to b.
+func EncodeMessage(b *Vec[byte], m *const Message) {
+	*b = append(*b, byte(m.Type))
+	putString(b, string(m.From))
+	putString(b, string(m.To))
+	putUvarint(b, m.Term)
+	putUvarint(b, m.LogTerm)
+	putUvarint(b, m.Index)
+	putUvarint(b, m.Commit)
+	putBool(b, m.Reject)
+	putUvarint(b, m.RejectHint)
+	putBool(b, m.Force)
+	putUvarint(b, uint64(len(m.Entries)))
+	for i := 0; i < len(m.Entries); i++ {
+		putLog(b, &m.Entries[i])
+	}
+	if m.Snapshot != nil {
+		*b = append(*b, 1)
+		putSnapshotMeta(b, &m.Snapshot)
+		putBytes(b, m.SnapshotData[:])
+	} else {
+		*b = append(*b, 0)
+	}
+}
+
+// DecodeMessage reads one message.
+func DecodeMessage(data []const byte) (Message, error) {
+	d := decoder{b: data}
+	var m Message
+	m.Type = MsgType(d.byte1())
+	m.From = ServerID(d.str())
+	m.To = ServerID(d.str())
+	m.Term = d.uvarint()
+	m.LogTerm = d.uvarint()
+	m.Index = d.uvarint()
+	m.Commit = d.uvarint()
+	m.Reject = d.boolean()
+	m.RejectHint = d.uvarint()
+	m.Force = d.boolean()
+	n := d.uvarint()
+	if n > uint64(len(data)) {
+		return _, errCorrupt
+	}
+	for i := uint64(0); i < n && !d.err; i++ {
+		m.Entries = append(m.Entries, d.log())
+	}
+	if d.boolean() {
+		m.Snapshot = d.snapshotMeta()
+		m.SnapshotData = d.bytes()
+	}
+	if !d.done() || m.Type < MsgApp || m.Type > MsgTimeoutNow {
+		return _, errCorrupt
+	}
+	return move m, nil
+}

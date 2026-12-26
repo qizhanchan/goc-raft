@@ -1,0 +1,371 @@
+package raft
+
+import (
+	"encoding/binary"
+	"errors"
+	"mem"
+	"net"
+	"os"
+	"queue"
+	"sync"
+	"thread"
+	"time"
+)
+
+// The transport carries Messages over TCP. Every server dials each peer it
+// sends to and only writes on that connection; it only reads on the
+// connections peers dialed to it (etcd's one-way streams). A connection
+// starts with the transport's preamble (bytes a multiplexer routes on, empty
+// for a plain listener), then frames: [u32 big-endian length][payload]. The
+// first frame is the hello -- the dialer's id and address, so a server
+// that does not have the dialer in its configuration yet can answer it --
+// and every later one a Message (EncodeMessage).
+
+const (
+	maxFrame       = 1 << 30
+	senderQueue    = 1024
+	readPoll       = 200 * time.Millisecond
+	writeTimeout   = 10 * time.Second
+	redialInterval = 100 * time.Millisecond
+)
+
+// Transport says how a Raft reaches its peers: NewTCPTransport listens on
+// an address of its own; NewStreamTransport takes connections a
+// multiplexer accepted. It is handed to NewRaft, which starts it.
+type Transport struct {
+	advertise   ServerAddress
+	preamble    string
+	ln          ?net.Listener
+	conns       ?queue.Queue[net.Conn]
+	dialTimeout time.Duration
+}
+
+// NewTCPTransport listens on bindAddr. advertise is the address peers dial
+// ("" advertises the bound address: an ephemeral port in tests).
+func NewTCPTransport(bindAddr string, advertise string) (Transport, error) {
+	ln, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return _, err
+	}
+	adv := advertise
+	if adv == "" {
+		adv = ln.Addr()
+	}
+	return Transport{advertise: ServerAddress(adv), ln: move ln, dialTimeout: 5 * time.Second}, nil
+}
+
+// NewStreamTransport takes its inbound connections from conns (a
+// multiplexer feeds it, having read its own routing preamble) and writes
+// preamble first on every connection it dials.
+func NewStreamTransport(advertise ServerAddress, preamble string, conns queue.Queue[net.Conn]) Transport {
+	return Transport{advertise: advertise, preamble: preamble, conns: conns, dialTimeout: 5 * time.Second}
+}
+
+// Addr is the address peers dial.
+func (t *const Transport) Addr() ServerAddress { return t.advertise }
+
+// SetDialTimeout bounds a dial to a peer (default 5s).
+func (t *Transport) SetDialTimeout(d time.Duration) { t.dialTimeout = d }
+
+// ---- running ----
+
+type peer struct {
+	addr ServerAddress
+	q    queue.Queue[Message]
+	h    thread.Handle
+}
+
+// transportRT is the running transport, owned by the raft loop.
+type transportRT struct {
+	id          ServerID
+	addr        ServerAddress
+	preamble    string
+	dialTimeout time.Duration
+	inbox       queue.Queue[event]
+	peers       map[ServerID]peer
+	stopped     sync.Mutex[bool]
+	acceptH     ?thread.Handle
+	lnStop      ?net.Stopper
+	connsQ      ?queue.Queue[net.Conn]
+}
+
+func isStopped(m *const sync.Mutex[bool]) bool {
+	v := false
+	m.With(func(b *bool) { v = *b })
+	return v
+}
+
+func startTransport(move t Transport, id ServerID, inbox queue.Queue[event]) (transportRT, error) {
+	rt := transportRT{id: id, addr: t.advertise, preamble: t.preamble, dialTimeout: t.dialTimeout, inbox: inbox,
+		peers: map[ServerID]peer{}, stopped: sync.NewMutex[bool](false)}
+	stopped := rt.stopped
+	if t.ln != nil {
+		var ln net.Listener = move t.ln
+		sp, err := ln.Stopper()
+		if err != nil {
+			_ = ln.Close()
+			return _, err
+		}
+		rt.lnStop = sp
+		hand := queue.New[net.Listener](1)
+		hand.Send(move ln)
+		rt.acceptH = thread.Spawn(Box(move func() {
+			l := hand.Recv() ?? panic("raft: listener handoff")
+			acceptLoop(&l, inbox, stopped)
+			_ = l.Close()
+		}))
+	} else if t.conns != nil {
+		conns := t.conns
+		rt.connsQ = conns
+		rt.acceptH = thread.Spawn(Box(move func() {
+			for !isStopped(&stopped) {
+				c, ok := conns.RecvTimeout(readPoll)
+				if !ok {
+					continue
+				}
+				if c == nil {
+					return
+				}
+				spawnReader(move c, inbox, stopped)
+			}
+		}))
+	}
+	return move rt, nil
+}
+
+func acceptLoop(ln *net.Listener, inbox queue.Queue[event], stopped sync.Mutex[bool]) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			if isStopped(&stopped) {
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		spawnReader(move c, inbox, stopped)
+	}
+}
+
+// spawnReader reads frames from an inbound connection on a thread of its
+// own; it ends when the peer closes, on a bad frame, or within readPoll of
+// the transport stopping. It never blocks on the raft loop: a message
+// that finds the inbox full is dropped, as a lossy network would.
+func spawnReader(move c net.Conn, inbox queue.Queue[event], stopped sync.Mutex[bool]) {
+	hand := queue.New[net.Conn](1)
+	hand.Send(move c)
+	h := thread.Spawn(Box(move func() {
+		conn := hand.Recv() ?? panic("raft: conn handoff")
+		readConn(&conn, inbox, stopped)
+		_ = conn.Close()
+	}))
+	h.Detach()
+}
+
+func readConn(c *net.Conn, inbox queue.Queue[event], stopped sync.Mutex[bool]) {
+	var buf Vec[byte]
+	chunk := make(Vec[byte], 64<<10)
+	hello := true
+	for {
+		if isStopped(&stopped) {
+			return
+		}
+		_ = c.SetReadDeadline(time.Now().Add(readPoll))
+		n, err := c.Read(chunk[:])
+		buf = append(buf, chunk[:n]...)
+		// Take every whole frame.
+		off := 0
+		for len(buf)-off >= 4 {
+			size := int(binary.BigEndian.Uint32(buf[off:]))
+			if size > maxFrame {
+				return
+			}
+			if len(buf)-off-4 < size {
+				break
+			}
+			frame := buf[off+4 : off+4+size]
+			off += 4 + size
+			if hello {
+				hello = false
+				d := decoder{b: frame}
+				id := ServerID(d.str())
+				addr := ServerAddress(d.str())
+				if !d.done() {
+					return
+				}
+				_ = inbox.TrySend(event.PeerAddr{id: id, addr: addr})
+				continue
+			}
+			m, derr := DecodeMessage(frame)
+			if derr != nil {
+				return
+			}
+			_ = inbox.TrySend(event.Msg(move m))
+		}
+		if off > 0 {
+			var rest Vec[byte]
+			rest = append(rest, buf[off:]...)
+			buf = move rest
+		}
+		if err != nil {
+			if os.IsTimeout(err) {
+				continue
+			}
+			return
+		}
+	}
+}
+
+// send queues m for its peer at addr, starting (or restarting, when the
+// address changed) the peer's sender. A full queue drops the message.
+func (t *transportRT) send(move m Message, addr ServerAddress) {
+	to := m.To
+	if p := &t.peers[to]; p != nil {
+		if p.addr == addr {
+			if back := p.q.TrySend(move m); back != nil {
+				t.reportFailure(move back)
+			}
+			return
+		}
+	}
+	if old := t.peers.Take(to); old != nil {
+		var o peer = move old
+		o.q.Close()
+		o.h.Detach()
+	}
+	q := queue.New[Message](senderQueue)
+	inbox := t.inbox
+	stopped := t.stopped
+	hello := Vec[byte]{}
+	hello = append(hello, t.preamble...)
+	var hb Vec[byte]
+	putString(&hb, string(t.id))
+	putString(&hb, string(t.addr))
+	hello = binary.BigEndian.AppendUint32(move hello, uint32(len(hb)))
+	hello = append(hello, hb[:]...)
+	helloS := string(move hello)
+	dialTimeout := t.dialTimeout
+	h := thread.Spawn(Box(move func() {
+		sendLoop(q, string(addr), helloS, dialTimeout, inbox, stopped)
+	}))
+	_ = q.TrySend(move m)
+	t.peers[to] = peer{addr: addr, q: q, h: move h}
+}
+
+func (t *const transportRT) reportFailure(move m Message) {
+	if m.Type == MsgSnap {
+		_ = t.inbox.TrySend(event.SnapStatus{id: m.To, ok: false})
+	} else {
+		_ = t.inbox.TrySend(event.Unreachable(m.To))
+	}
+}
+
+func sendLoop(q queue.Queue[Message], addr string, hello string, dialTimeout time.Duration, inbox queue.Queue[event], stopped sync.Mutex[bool]) {
+	var conn ?net.Conn
+	var lastFail time.Time
+	var frame Vec[byte]
+	for {
+		mm := q.Recv()
+		if mm == nil {
+			break
+		}
+		m := move mm
+		if isStopped(&stopped) {
+			break
+		}
+		snap := m.Type == MsgSnap
+		to := m.To
+		if conn == nil {
+			if !lastFail.IsZero() && time.Since(lastFail) < redialInterval {
+				failed(inbox, to, snap)
+				continue
+			}
+			c, err := net.DialTimeout("tcp", addr, dialTimeout)
+			if err != nil {
+				lastFail = time.Now()
+				failed(inbox, to, snap)
+				continue
+			}
+			_ = c.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if werr := writeAll(&c, []const byte(hello)); werr != nil {
+				_ = c.Close()
+				lastFail = time.Now()
+				failed(inbox, to, snap)
+				continue
+			}
+			conn = move c
+		}
+		frame.Clear()
+		frame = append(frame, 0, 0, 0, 0)
+		EncodeMessage(&frame, &m)
+		binary.BigEndian.PutUint32(frame[:4], uint32(len(frame)-4))
+		ok := false
+		if conn != nil {
+			_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
+			ok = writeAll(&conn, frame[:]) == nil
+		}
+		if !ok {
+			if c := mem.Take(&conn); c != nil {
+				var cc net.Conn = move c
+				_ = cc.Close()
+			}
+			lastFail = time.Now()
+			failed(inbox, to, snap)
+			continue
+		}
+		if snap {
+			_ = inbox.TrySend(event.SnapStatus{id: to, ok: true})
+		}
+	}
+	if c := mem.Take(&conn); c != nil {
+		var cc net.Conn = move c
+		_ = cc.Close()
+	}
+}
+
+func failed(inbox queue.Queue[event], to ServerID, snap bool) {
+	if snap {
+		_ = inbox.TrySend(event.SnapStatus{id: to, ok: false})
+	} else {
+		_ = inbox.TrySend(event.Unreachable(to))
+	}
+}
+
+func writeAll(c *net.Conn, b []const byte) error {
+	off := 0
+	for off < len(b) {
+		n, err := c.Write(b[off:])
+		if err != nil {
+			return err
+		}
+		off += n
+	}
+	return nil
+}
+
+// stop ends the accept loop and every sender, and tells the readers to
+// end (they notice within readPoll).
+func (t *transportRT) stop() {
+	t.stopped.With(func(b *bool) { *b = true })
+	if t.lnStop != nil {
+		t.lnStop.Stop()
+	}
+	if h := mem.Take(&t.acceptH); h != nil {
+		var hh thread.Handle = move h
+		hh.Join()
+	}
+	var ids Vec[ServerID]
+	for id, _ := range t.peers {
+		ids = append(ids, id)
+	}
+	for _, id := range ids {
+		if p := t.peers.Take(id); p != nil {
+			var pp peer = move p
+			pp.q.Close()
+			pp.h.Join()
+		}
+	}
+}

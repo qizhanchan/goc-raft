@@ -1,0 +1,535 @@
+package raft
+
+// End to end: servers on 127.0.0.1 (ephemeral ports) with file storage,
+// the TCP transport and a small FSM. Waits poll with generous deadlines;
+// nothing depends on a tight timing.
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"mem"
+	"path/filepath"
+	"queue"
+	"strings"
+	"sync"
+	"testing"
+	"thread"
+	"time"
+)
+
+// testFSM records the commands it applied; the test reads them through
+// the shared handle.
+type testFSM struct {
+	m sync.Mutex[Vec[string]]
+}
+
+var errBadCommand = errors.New("bad command")
+
+func (f *testFSM) Apply(l *const Log) error {
+	cmd := string(l.Data[:])
+	f.m.With(func(v *Vec[string]) { *v = append(*v, cmd) })
+	if cmd == "fail" {
+		return errBadCommand
+	}
+	return nil
+}
+
+func (f *testFSM) Snapshot() (Box[FSMSnapshot], error) {
+	var s string
+	f.m.With(func(v *Vec[string]) { s = strings.Join((*v)[:], ",") })
+	return Box(testSnap{data: s}), nil
+}
+
+func (f *testFSM) Restore(r *io.Reader) error {
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	text := string(b[:])
+	f.m.With(func(v *Vec[string]) { *v = splitState(text) })
+	return nil
+}
+
+type testSnap struct {
+	data string
+}
+
+func (s *testSnap) Persist(sink *SnapshotSink) error {
+	if _, err := sink.Write([]const byte(s.data)); err != nil {
+		_ = sink.Cancel()
+		return err
+	}
+	return sink.Close()
+}
+
+func (s *testSnap) Release() {}
+
+func fsmState(m *const sync.Mutex[Vec[string]]) string {
+	var s string
+	m.With(func(v *Vec[string]) { s = strings.Join((*v)[:], ",") })
+	return s
+}
+
+type testNode struct {
+	id    ServerID
+	addr  ServerAddress
+	dir   string
+	r     ?Raft
+	state sync.Mutex[Vec[string]]
+}
+
+func testConfig(id ServerID) Config {
+	c := DefaultConfig()
+	c.LocalID = id
+	c.HeartbeatTimeout = 50 * time.Millisecond
+	c.ElectionTimeout = 200 * time.Millisecond
+	c.SnapshotInterval = 0
+	c.TrailingLogs = 10
+	return move c
+}
+
+// start opens n's raft on its directory and address ("" picks a port).
+func (n *testNode) start(t *testing.T, cfg *const Config) {
+	bind := string(n.addr)
+	if bind == "" {
+		bind = "127.0.0.1:0"
+	}
+	var tr ?Transport
+	var lastErr error
+	for i := 0; i < 50; i++ {
+		x, err := NewTCPTransport(bind, "")
+		if err == nil {
+			tr = move x
+			break
+		}
+		lastErr = err
+		time.Sleep(20 * time.Millisecond)
+	}
+	if tr == nil {
+		t.Fatalf("transport for %s: %v", n.id, lastErr)
+		return
+	}
+	trans := move tr
+	n.addr = trans.Addr()
+	n.state = sync.NewMutex[Vec[string]](Vec[string]{})
+	r, err := NewRaft(cfg, Box(testFSM{m: n.state}), n.dir, move trans)
+	if err != nil {
+		t.Fatalf("NewRaft %s: %v", n.id, err)
+		return
+	}
+	n.r = move r
+}
+
+func (n *testNode) stop() {
+	if r := mem.Take(&n.r); r != nil {
+		var rr Raft = move r
+		_ = rr.Shutdown()
+	}
+}
+
+func newNodes(t *testing.T, n int) Vec[testNode] {
+	var out Vec[testNode]
+	base := t.TempDir()
+	for i := 1; i <= n; i++ {
+		id := ServerID(fmt.Sprintf("node%d", i))
+		out = append(out, testNode{id: id, dir: filepath.Join(base, string(id)), state: sync.NewMutex[Vec[string]](Vec[string]{})})
+	}
+	return move out
+}
+
+// cluster starts nodes with transports first (to learn the addresses),
+// then bootstraps every one with the full configuration and
+// starts raft.
+func startCluster(t *testing.T, nodes *Vec[testNode]) {
+	var conf Configuration
+	var trs Vec[Transport]
+	for i := 0; i < len(*nodes); i++ {
+		tr, err := NewTCPTransport("127.0.0.1:0", "")
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		(*nodes)[i].addr = tr.Addr()
+		conf.Servers = append(conf.Servers, Server{Suffrage: Voter, ID: (*nodes)[i].id, Address: tr.Addr()})
+		trs = append(trs, move tr)
+	}
+	slicesReverseT(&trs)
+	for i := 0; i < len(*nodes); i++ {
+		n := &(*nodes)[i]
+		if err := BootstrapCluster(n.dir, &conf); err != nil {
+			t.Fatal(err)
+		}
+		cfg := testConfig(n.id)
+		tr := trs.Pop() ?? panic("transport")
+		r, err := NewRaft(&cfg, Box(testFSM{m: n.state}), n.dir, move tr)
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		n.r = move r
+	}
+}
+
+func slicesReverseT(v *Vec[Transport]) {
+	var out Vec[Transport]
+	for len(*v) > 0 {
+		out = append(out, v.Pop() ?? panic("x"))
+	}
+	*v = move out
+}
+
+func stopAll(nodes *Vec[testNode]) {
+	for i := 0; i < len(*nodes); i++ {
+		(*nodes)[i].stop()
+	}
+}
+
+// waitLeader polls until exactly one running node leads.
+func waitLeader(t *testing.T, nodes *const Vec[testNode]) int {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		found := -1
+		count := 0
+		for i := 0; i < len(*nodes); i++ {
+			nd := &(*nodes)[i]
+			if nd.r != nil && nd.r.State() == Leader {
+				found = i
+				count++
+			}
+		}
+		if count == 1 {
+			return found
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("no leader elected")
+	return -1
+}
+
+func waitState(t *testing.T, nodes *const Vec[testNode], idxs []const int, want string) {
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		ok := true
+		for _, i := range idxs {
+			if fsmState(&(*nodes)[i].state) != want {
+				ok = false
+			}
+		}
+		if ok {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for _, i := range idxs {
+		t.Errorf("%s: %q", (*nodes)[i].id, fsmState(&(*nodes)[i].state))
+	}
+	t.Fatalf("FSMs did not reach %q", want)
+}
+
+func raftOf(n *const testNode) *const Raft from n {
+	if n.r != nil {
+		return &n.r
+	}
+	panic("node not running")
+}
+
+func TestClusterReplicatesAndAnswers(t *testing.T) {
+	nodes := newNodes(t, 3)
+	startCluster(t, &nodes)
+	defer stopAll(&nodes)
+	li := waitLeader(t, &nodes)
+	l := raftOf(&nodes[li])
+	var want Vec[string]
+	for i := 0; i < 20; i++ {
+		cmd := fmt.Sprintf("c%d", i)
+		resp, err := l.Apply(Vec[byte](cmd), 5*time.Second)
+		if err != nil || resp != nil {
+			t.Fatalf("apply %s: %v %v", cmd, resp, err)
+		}
+		want = append(want, cmd)
+	}
+	// The FSM's answer reaches the proposer.
+	resp, err := l.Apply(Vec[byte]("fail"), 5*time.Second)
+	if err != nil || resp != errBadCommand {
+		t.Fatalf("apply fail: %v %v", resp, err)
+	}
+	want = append(want, "fail")
+	if err := l.Barrier(5 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 1, 2}, strings.Join(want[:], ","))
+	for i := 0; i < 3; i++ {
+		if i == li {
+			continue
+		}
+		f := raftOf(&nodes[i])
+		if _, err := f.Apply(Vec[byte]("x"), time.Second); err != ErrNotLeader {
+			t.Fatalf("follower apply: %v", err)
+		}
+		addr, id := f.Leader()
+		if id != nodes[li].id || addr != nodes[li].addr {
+			t.Fatalf("follower sees leader %s at %s", id, addr)
+		}
+	}
+	conf, idx, cerr := l.GetConfiguration()
+	if cerr != nil || len(conf.Servers) != 3 || idx != 1 {
+		t.Fatalf("configuration %d servers at %d: %v", len(conf.Servers), idx, cerr)
+	}
+	st := l.Stats()
+	if st["state"] != "Leader" || st["num_peers"] != "2" {
+		t.Fatalf("stats %v", st)
+	}
+	// The last entry is the barrier; the command before it is the answer.
+	if got := l.LastCommandIndex(l.LastIndex()); got != l.LastIndex()-1 {
+		t.Fatalf("LastCommandIndex = %d, last index %d", got, l.LastIndex())
+	}
+}
+
+func TestClusterLeaderFailoverAndRejoin(t *testing.T) {
+	nodes := newNodes(t, 3)
+	startCluster(t, &nodes)
+	defer stopAll(&nodes)
+	li := waitLeader(t, &nodes)
+	if _, err := raftOf(&nodes[li]).Apply(Vec[byte]("a"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 1, 2}, "a")
+	oldTerm := raftOf(&nodes[li]).CurrentTerm()
+	nodes[li].stop()
+	ni := waitLeader(t, &nodes)
+	if ni == li {
+		t.Fatal("stopped node still leads")
+	}
+	if raftOf(&nodes[ni]).CurrentTerm() <= oldTerm {
+		t.Fatal("new leader not in a later term")
+	}
+	if _, err := raftOf(&nodes[ni]).Apply(Vec[byte]("b"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// The old leader restarts on its directory and address and catches up
+	// (its FSM is rebuilt by replaying the log).
+	cfg := testConfig(nodes[li].id)
+	nodes[li].start(t, &cfg)
+	waitState(t, &nodes, []const int{0, 1, 2}, "a,b")
+}
+
+func TestClusterMembershipChanges(t *testing.T) {
+	nodes := newNodes(t, 3)
+	// Only node1 is bootstrapped; the others start empty and are added.
+	{
+		tr, err := NewTCPTransport("127.0.0.1:0", "")
+		if err != nil {
+			t.Fatal(err)
+			return
+		}
+		nodes[0].addr = tr.Addr()
+		conf := Configuration{Servers: Vec[Server]{Server{Suffrage: Voter, ID: nodes[0].id, Address: tr.Addr()}}}
+		if err := BootstrapCluster(nodes[0].dir, &conf); err != nil {
+			t.Fatal(err)
+		}
+		cfg := testConfig(nodes[0].id)
+		r, rerr := NewRaft(&cfg, Box(testFSM{m: nodes[0].state}), nodes[0].dir, move tr)
+		if rerr != nil {
+			t.Fatal(rerr)
+			return
+		}
+		nodes[0].r = move r
+	}
+	defer stopAll(&nodes)
+	for i := 1; i < 3; i++ {
+		cfg := testConfig(nodes[i].id)
+		nodes[i].start(t, &cfg)
+	}
+	waitLeader(t, &nodes)
+	l := raftOf(&nodes[0])
+	if l.State() != Leader {
+		t.Fatal("node1 does not lead its single-node cluster")
+	}
+	if _, err := l.Apply(Vec[byte]("one"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.AddVoter(nodes[1].id, nodes[1].addr, 10*time.Second); err != nil {
+		t.Fatalf("AddVoter: %v", err)
+	}
+	if err := l.AddNonvoter(nodes[2].id, nodes[2].addr, 10*time.Second); err != nil {
+		t.Fatalf("AddNonvoter: %v", err)
+	}
+	if _, err := l.Apply(Vec[byte]("two"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 1, 2}, "one,two")
+	conf, _, _ := l.GetConfiguration()
+	if conf.Voters() != 2 || len(conf.Servers) != 3 || conf.IsVoter(nodes[2].id) {
+		t.Fatalf("configuration: %d voters of %d", conf.Voters(), len(conf.Servers))
+	}
+	// Promote, demote, remove.
+	if err := l.AddVoter(nodes[2].id, nodes[2].addr, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.DemoteVoter(nodes[1].id, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.RemoveServer(nodes[1].id, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	conf2, _, _ := l.GetConfiguration()
+	if len(conf2.Servers) != 2 || !conf2.IsVoter(nodes[2].id) || conf2.find(nodes[1].id) != nil {
+		t.Fatalf("final configuration has %d servers", len(conf2.Servers))
+	}
+	if _, err := l.Apply(Vec[byte]("three"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 2}, "one,two,three")
+	// Changes on a follower are refused.
+	if err := raftOf(&nodes[2]).AddVoter("x", "127.0.0.1:1", time.Second); err != ErrNotLeader {
+		t.Fatalf("follower AddVoter: %v", err)
+	}
+}
+
+func TestClusterSnapshotInstallAndRestart(t *testing.T) {
+	nodes := newNodes(t, 2)
+	tr, err := NewTCPTransport("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	nodes[0].addr = tr.Addr()
+	conf := Configuration{Servers: Vec[Server]{Server{Suffrage: Voter, ID: nodes[0].id, Address: tr.Addr()}}}
+	if err := BootstrapCluster(nodes[0].dir, &conf); err != nil {
+		t.Fatal(err)
+	}
+	if err := BootstrapCluster(nodes[0].dir, &conf); err != ErrCantBootstrap {
+		t.Fatalf("second bootstrap: %v", err)
+	}
+	cfg := testConfig(nodes[0].id)
+	cfg.SegmentBytes = 1024
+	r, rerr := NewRaft(&cfg, Box(testFSM{m: nodes[0].state}), nodes[0].dir, move tr)
+	if rerr != nil {
+		t.Fatal(rerr)
+		return
+	}
+	nodes[0].r = move r
+	defer stopAll(&nodes)
+	waitLeader(t, &nodes)
+	l := raftOf(&nodes[0])
+	var want Vec[string]
+	for i := 0; i < 60; i++ {
+		cmd := fmt.Sprintf("s%d", i)
+		if _, err := l.Apply(Vec[byte](cmd), 5*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, cmd)
+	}
+	if err := l.Snapshot(10 * time.Second); err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	if err := l.Snapshot(10 * time.Second); err != ErrNothingNewToSnapshot {
+		t.Fatalf("second snapshot: %v", err)
+	}
+	st := l.Stats()
+	if st["last_snapshot_index"] == "0" {
+		t.Fatalf("stats %v", st)
+	}
+	// A new server gets the snapshot over the network, then the tail.
+	cfg2 := testConfig(nodes[1].id)
+	nodes[1].start(t, &cfg2)
+	if err := l.AddVoter(nodes[1].id, nodes[1].addr, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.Apply(Vec[byte]("tail"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	want = append(want, "tail")
+	waitState(t, &nodes, []const int{0, 1}, strings.Join(want[:], ","))
+	if s1 := raftOf(&nodes[1]).Stats(); s1["last_snapshot_index"] == "0" {
+		t.Fatalf("follower did not install a snapshot: %v", s1)
+	}
+	// Restart both: each restores its snapshot and replays its log.
+	stopAll(&nodes)
+	for i := 0; i < 2; i++ {
+		c := testConfig(nodes[i].id)
+		nodes[i].start(t, &c)
+	}
+	li := waitLeader(t, &nodes)
+	if err := raftOf(&nodes[li]).Barrier(10 * time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 1}, strings.Join(want[:], ","))
+}
+
+func TestClusterLeadershipTransfer(t *testing.T) {
+	nodes := newNodes(t, 3)
+	startCluster(t, &nodes)
+	defer stopAll(&nodes)
+	li := waitLeader(t, &nodes)
+	target := (li + 1) % 3
+	if err := raftOf(&nodes[li]).LeadershipTransferToServer(nodes[target].id, 10*time.Second); err != nil {
+		t.Fatalf("transfer: %v", err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && raftOf(&nodes[target]).State() != Leader {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if raftOf(&nodes[target]).State() != Leader {
+		t.Fatalf("%s did not become leader", nodes[target].id)
+	}
+	if _, err := raftOf(&nodes[target]).Apply(Vec[byte]("after"), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, &nodes, []const int{0, 1, 2}, "after")
+}
+
+// TestShutdownConcurrent: Shutdown from several threads at once returns
+// everywhere, and requests afterwards fail cleanly (H2-17's concern).
+func TestShutdownConcurrent(t *testing.T) {
+	nodes := newNodes(t, 1)
+	startCluster(t, &nodes)
+	waitLeader(t, &nodes)
+	r := *raftOf(&nodes[0])
+	thread.Parallel(4, func(i int) {
+		_ = r.Shutdown()
+	})
+	if r.State() != Shutdown {
+		t.Fatalf("state %s", r.State())
+	}
+	if _, err := r.Apply(Vec[byte]("late"), time.Second); err != ErrRaftShutdown {
+		t.Fatalf("apply after shutdown: %v", err)
+	}
+	if _, _, err := r.GetConfiguration(); err != ErrRaftShutdown {
+		t.Fatalf("configuration after shutdown: %v", err)
+	}
+	nodes[0].stop()
+	has, err := HasExistingState(nodes[0].dir)
+	if err != nil || !has {
+		t.Fatalf("HasExistingState: %v %v", has, err)
+	}
+	empty, _ := HasExistingState(t.TempDir())
+	if empty {
+		t.Fatal("empty directory has state")
+	}
+}
+
+func TestNotifyCh(t *testing.T) {
+	nodes := newNodes(t, 1)
+	tr, err := NewTCPTransport("127.0.0.1:0", "")
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	conf := Configuration{Servers: Vec[Server]{Server{Suffrage: Voter, ID: nodes[0].id, Address: tr.Addr()}}}
+	_ = BootstrapCluster(nodes[0].dir, &conf)
+	notify := queue.New[bool](8)
+	cfg := testConfig(nodes[0].id)
+	cfg.NotifyCh = notify
+	r, rerr := NewRaft(&cfg, Box(testFSM{m: nodes[0].state}), nodes[0].dir, move tr)
+	if rerr != nil {
+		t.Fatal(rerr)
+		return
+	}
+	defer r.Shutdown()
+	v, ok := notify.RecvTimeout(15 * time.Second)
+	if !ok || !(v ?? false) {
+		t.Fatal("no leadership notification")
+	}
+}

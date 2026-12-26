@@ -1,0 +1,42 @@
+package raft
+
+import "io"
+
+// FSM is the replicated state machine. Raft calls it on one thread of its
+// own (the apply thread), one call at a time, so the FSM needs no lock for
+// that; state the rest of the program reads goes behind a lock or other
+// shared handle the FSM holds (it is Sendable: it moves to that thread).
+//
+// hashicorp/raft differences: Apply returns an error (the response)
+// instead of interface{}; Restore reads from an io.Reader the library
+// owns (no ReadCloser to close).
+type FSM interface {
+	Sendable
+	// Apply applies a committed LogCommand entry. The returned error is the
+	// FSM's answer to the proposer (Raft.Apply's response), not a failure
+	// of raft: every replica applies the same entry the same way.
+	*Apply(l *const Log) error
+	// Snapshot captures the state for a snapshot. It runs between applies;
+	// the returned FSMSnapshot is persisted on another thread while applies
+	// continue, so it must not share mutable state with the FSM.
+	*Snapshot() (Box[FSMSnapshot], error)
+	// Restore replaces the state with a snapshot's.
+	*Restore(r *io.Reader) error
+}
+
+// FSMSnapshot writes a captured state into a snapshot.
+type FSMSnapshot interface {
+	Sendable
+	// Persist writes the state to sink and closes it (Cancel on failure).
+	*Persist(sink *SnapshotSink) error
+	// Release is called when the snapshot is no longer needed.
+	*Release()
+}
+
+// SnapshotSink receives a snapshot's bytes.
+type SnapshotSink interface {
+	*Write(p []const byte) (int, error)
+	*Close() error
+	*Cancel() error
+	ID() string
+}

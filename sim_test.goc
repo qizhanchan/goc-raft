@@ -1,0 +1,383 @@
+package raft
+
+// A deterministic simulation for Core: nodes with in-memory "disks", a
+// network that can drop, partition and reorder nothing (delivery is FIFO
+// per run), and a clock advanced by Tick. The test cases follow the ideas
+// of etcd-raft's raft_test.go and paper_test.go (election, replication,
+// leader change, partitions, membership, snapshots, restarts) and
+// hashicorp/raft's raft_test.go (removing the leader, non-voters,
+// leadership transfer).
+
+import (
+	"fmt"
+	"mem"
+	"strings"
+	"testing"
+)
+
+// disk is what survives a node's crash.
+type disk struct {
+	hard       HardState
+	snap       SnapshotMeta
+	snapData   string
+	offset     uint64
+	offsetTerm uint64
+	entries    Vec[Log]
+}
+
+func (d *disk) lastIndex() uint64 { return d.offset + uint64(len(d.entries)) }
+
+func (d *disk) append(ents []const Log) {
+	for i := 0; i < len(ents); i++ {
+		e := &ents[i]
+		if e.Index <= d.lastIndex() {
+			d.entries.Truncate(int(e.Index - d.offset - 1))
+		}
+		if e.Index != d.lastIndex()+1 {
+			panic(fmt.Sprintf("disk: gap: append %d after %d", e.Index, d.lastIndex()))
+		}
+		d.entries = append(d.entries, e.clone())
+	}
+}
+
+type simNode struct {
+	id      ServerID
+	core    Core
+	disk    disk
+	fsm     Vec[string] // applied commands
+	down    bool
+	applied uint64
+}
+
+func (n *const simNode) state() string { return strings.Join(n.fsm[:], ",") }
+
+// sim reports a broken invariant by panicking (the test process stops with
+// the message): it cannot hold the test's *testing.T while the test uses it.
+type sim struct {
+	cfg    CoreConfig
+	nodes  Vec[simNode]
+	queue  Vec[Message]
+	cut    map[string]bool // "a->b" dropped
+	isoSet map[ServerID]bool
+}
+
+func confOf(ids []const ServerID) Configuration {
+	var c Configuration
+	for _, id := range ids {
+		c.Servers = append(c.Servers, Server{Suffrage: Voter, ID: id, Address: ServerAddress(string(id) + ":1")})
+	}
+	return move c
+}
+
+// bootstrapDisk is what BootstrapCluster writes: the configuration as entry 1 of term 1.
+func bootstrapDisk(conf *const Configuration) disk {
+	var d disk
+	d.hard.Term = 1
+	d.entries = append(d.entries, Log{Index: 1, Term: 1, Type: LogConfiguration, Data: EncodeConfiguration(conf)})
+	return move d
+}
+
+func newSim(t *testing.T, n int, preVote, checkQuorum bool) sim {
+	_ = t
+	s := sim{cfg: CoreConfig{ElectionTick: 10, HeartbeatTick: 1, PreVote: preVote, CheckQuorum: checkQuorum, Seed: 42},
+		cut: map[string]bool{}, isoSet: map[ServerID]bool{}}
+	var ids Vec[ServerID]
+	for i := 1; i <= n; i++ {
+		ids = append(ids, ServerID(fmt.Sprintf("n%d", i)))
+	}
+	conf := confOf(ids[:])
+	for _, id := range ids {
+		s.addNode(id, bootstrapDisk(&conf))
+	}
+	return move s
+}
+
+func (s *sim) addNode(id ServerID, move d disk) {
+	node := simNode{id: id, disk: move d}
+	node.core = s.boot(id, &node.disk)
+	node.fsm = splitState(node.disk.snapData)
+	node.applied = node.disk.snap.Index
+	s.nodes = append(s.nodes, move node)
+}
+
+func splitState(s string) Vec[string] {
+	var out Vec[string]
+	if s != "" {
+		for _, p := range strings.Split(s, ",") {
+			out = append(out, p)
+		}
+	}
+	return move out
+}
+
+func (s *const sim) boot(id ServerID, d *const disk) Core {
+	cfg := s.cfg
+	cfg.ID = id
+	var ents Vec[Log]
+	for i := 0; i < len(d.entries); i++ {
+		ents = append(ents, d.entries[i].clone())
+	}
+	return NewCore(cfg, CoreState{Hard: d.hard, Snapshot: d.snap.clone(), OffsetTerm: d.offsetTerm,
+		Entries: move ents, Applied: d.snap.Index})
+}
+
+func (s *const sim) idx(id ServerID) int {
+	for i := 0; i < len(s.nodes); i++ {
+		if s.nodes[i].id == id {
+			return i
+		}
+	}
+	panic("sim: no node " + string(id))
+}
+
+func (s *sim) node(id ServerID) *simNode { return &s.nodes[s.idx(id)] }
+
+func (s *const sim) dropped(from, to ServerID) bool {
+	if s.isoSet[from] || s.isoSet[to] {
+		return true
+	}
+	return s.cut[string(from)+"->"+string(to)]
+}
+
+// isolate cuts id off from everyone; heal undoes all cuts.
+func (s *sim) isolate(id ServerID) { s.isoSet[id] = true }
+
+func (s *sim) heal() {
+	s.isoSet.Clear()
+	s.cut.Clear()
+}
+
+// partition splits the nodes into the two groups (both ways).
+func (s *sim) partition(a, b []const ServerID) {
+	for _, x := range a {
+		for _, y := range b {
+			s.cut[string(x)+"->"+string(y)] = true
+			s.cut[string(y)+"->"+string(x)] = true
+		}
+	}
+}
+
+// process does one node's Ready.
+func (s *sim) process(i int) bool {
+	n := &s.nodes[i]
+	if n.down || !n.core.HasReady() {
+		return false
+	}
+	rd := n.core.Ready()
+	if rd.HardStateChanged {
+		n.disk.hard = rd.HardState
+	}
+	if rs := mem.Take(&rd.Snapshot); rs != nil {
+		n.disk.snap = rs.Meta.clone()
+		n.disk.snapData = string(rs.Data[:])
+		n.disk.offset, n.disk.offsetTerm = rs.Meta.Index, rs.Meta.Term
+		n.disk.entries.Clear()
+		n.fsm = splitState(n.disk.snapData)
+		n.applied = rs.Meta.Index
+	}
+	n.disk.append(rd.Entries[:])
+	for len(rd.Messages) > 0 {
+		m := rd.Messages.Remove(0)
+		if m.Type == MsgSnap {
+			m.SnapshotData = Vec[byte](n.disk.snapData)
+		}
+		s.queue = append(s.queue, move m)
+	}
+	for k := 0; k < len(rd.Committed); k++ {
+		e := &rd.Committed[k]
+		if e.Index != n.applied+1 {
+			panic(fmt.Sprintf("%s applies %d after %d", n.id, e.Index, n.applied))
+		}
+		n.applied = e.Index
+		if e.Type == LogCommand {
+			n.fsm = append(n.fsm, string(e.Data[:]))
+		}
+	}
+	return true
+}
+
+// settle processes Readies and delivers messages until nothing moves.
+func (s *sim) settle() {
+	for round := 0; round < 10000; round++ {
+		moved := false
+		for i := 0; i < len(s.nodes); i++ {
+			if s.process(i) {
+				moved = true
+			}
+		}
+		if len(s.queue) > 0 {
+			moved = true
+			msgs := mem.Replace(&s.queue, Vec[Message]{})
+			for len(msgs) > 0 {
+				m := msgs.Remove(0)
+				if s.dropped(m.From, m.To) {
+					continue
+				}
+				found := false
+				for i := 0; i < len(s.nodes); i++ {
+					if s.nodes[i].id == m.To && !s.nodes[i].down {
+						found = true
+						if m.Type == MsgSnap {
+							// A delivered snapshot reports success to the sender.
+							from := m.From
+							to := m.To
+							s.nodes[i].core.Step(move m)
+							s.node(from).core.ReportSnapshot(to, true)
+						} else {
+							s.nodes[i].core.Step(move m)
+						}
+						break
+					}
+				}
+				_ = found
+			}
+		}
+		if !moved {
+			return
+		}
+	}
+	panic("sim: did not settle")
+}
+
+// tick advances every live node's clock n times, settling after each.
+func (s *sim) tick(n int) {
+	for k := 0; k < n; k++ {
+		for i := 0; i < len(s.nodes); i++ {
+			if !s.nodes[i].down {
+				s.nodes[i].core.Tick()
+			}
+		}
+		s.settle()
+	}
+}
+
+// leader is the one leader among the live, connected nodes with the
+// highest term, "" when none.
+func (s *const sim) leader() ServerID {
+	var best ServerID
+	var bestTerm uint64
+	for i := 0; i < len(s.nodes); i++ {
+		n := &s.nodes[i]
+		if !n.down && n.core.State() == Leader && n.core.Term() >= bestTerm {
+			best, bestTerm = n.id, n.core.Term()
+		}
+	}
+	return best
+}
+
+func (s *sim) waitLeader() ServerID {
+	for k := 0; k < 200; k++ {
+		if l := s.leader(); l != "" {
+			return l
+		}
+		s.tick(1)
+	}
+	panic("no leader elected")
+}
+
+func (s *sim) propose(id ServerID, cmd string) error {
+	_, _, err := s.node(id).core.Propose(LogCommand, Vec[byte](cmd))
+	s.settle()
+	return err
+}
+
+// checkSafety: no two leaders in one term; every pair of logs agrees on
+// the committed prefix; FSMs are prefixes of each other.
+func (s *const sim) checkSafety() {
+	leaders := map[uint64]ServerID{}
+	for i := 0; i < len(s.nodes); i++ {
+		n := &s.nodes[i]
+		if n.down || n.core.State() != Leader {
+			continue
+		}
+		if other := leaders[n.core.Term()]; other != "" && other != n.id {
+			panic(fmt.Sprintf("two leaders in term %d: %s and %s", n.core.Term(), other, n.id))
+		}
+		leaders[n.core.Term()] = n.id
+	}
+	for i := 0; i < len(s.nodes); i++ {
+		for j := i + 1; j < len(s.nodes); j++ {
+			a, b := &s.nodes[i], &s.nodes[j]
+			ca, cb := a.core.CommitIndex(), b.core.CommitIndex()
+			c := ca
+			if cb < c {
+				c = cb
+			}
+			lo := a.core.FirstIndex()
+			if b.core.FirstIndex() > lo {
+				lo = b.core.FirstIndex()
+			}
+			for k := lo; k <= c; k++ {
+				ta, oka := a.core.TermAt(k)
+				tb, okb := b.core.TermAt(k)
+				if oka && okb && ta != tb {
+					panic(fmt.Sprintf("committed entry %d differs: %s has term %d, %s term %d", k, a.id, ta, b.id, tb))
+				}
+			}
+			sa, sb := a.state(), b.state()
+			if !strings.HasPrefix(sa, sb) && !strings.HasPrefix(sb, sa) {
+				panic(fmt.Sprintf("FSMs diverge:\n %s: %s\n %s: %s", a.id, sa, b.id, sb))
+			}
+		}
+	}
+}
+
+func (s *const sim) checkConverged(ids []const ServerID) {
+	want := s.nodes[s.idx(ids[0])].state()
+	for _, id := range ids {
+		if got := s.nodes[s.idx(id)].state(); got != want {
+			panic(fmt.Sprintf("%s FSM = %q, %s has %q", id, got, ids[0], want))
+		}
+	}
+}
+
+func (s *const sim) ids() Vec[ServerID] {
+	var out Vec[ServerID]
+	for i := 0; i < len(s.nodes); i++ {
+		out = append(out, s.nodes[i].id)
+	}
+	return move out
+}
+
+// crash drops a node's volatile state and boots it again from its disk.
+func (s *sim) crash(id ServerID) {
+	i := s.idx(id)
+	n := &s.nodes[i]
+	cfg := s.cfg
+	cfg.ID = id
+	var ents Vec[Log]
+	for k := 0; k < len(n.disk.entries); k++ {
+		ents = append(ents, n.disk.entries[k].clone())
+	}
+	n.core = NewCore(cfg, CoreState{Hard: n.disk.hard, Snapshot: n.disk.snap.clone(),
+		OffsetTerm: n.disk.offsetTerm, Entries: move ents, Applied: n.disk.snap.Index})
+	n.fsm = splitState(n.disk.snapData)
+	n.applied = n.disk.snap.Index
+}
+
+// snapshot takes a snapshot of id's FSM at its applied index and compacts
+// its log, keeping trailing entries.
+func (s *sim) snapshot(id ServerID, trailing uint64) {
+	n := s.node(id)
+	idx := n.applied
+	term, _ := n.core.TermAt(idx)
+	conf, ci := n.core.ConfigurationAt(idx)
+	meta := SnapshotMeta{Index: idx, Term: term, Configuration: move conf, ConfigurationIndex: ci}
+	n.disk.snap = meta.clone()
+	n.disk.snapData = n.state()
+	upTo := uint64(0)
+	if idx > trailing {
+		upTo = idx - trailing
+	}
+	n.core.Compact(upTo, &meta)
+	if upTo > n.disk.offset {
+		t, _ := n.core.TermAt(upTo)
+		drop := int(upTo - n.disk.offset)
+		var rest Vec[Log]
+		for k := drop; k < len(n.disk.entries); k++ {
+			rest = append(rest, n.disk.entries[k].clone())
+		}
+		n.disk.entries = move rest
+		n.disk.offset, n.disk.offsetTerm = upTo, t
+	}
+}

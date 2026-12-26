@@ -1,0 +1,536 @@
+package raft
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestSingleNodeElectsItselfAndCommits(t *testing.T) {
+	s := newSim(t, 1, false, false)
+	l := s.waitLeader()
+	if l != "n1" {
+		t.Fatalf("leader %q", l)
+	}
+	for i := 0; i < 5; i++ {
+		if err := s.propose(l, fmt.Sprintf("c%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.node("n1").state(); got != "c0,c1,c2,c3,c4" {
+		t.Fatalf("fsm %q", got)
+	}
+}
+
+func TestElectionOneLeaderPerTerm(t *testing.T) {
+	for _, pre := range []const bool{false, true} {
+		s := newSim(t, 5, pre, true)
+		l := s.waitLeader()
+		s.tick(30)
+		s.checkSafety()
+		if s.leader() != l {
+			t.Fatalf("prevote=%v: leader changed from %s to %s on a quiet network", pre, l, s.leader())
+		}
+		term := s.node(l).core.Term()
+		for _, id := range s.ids() {
+			if n := s.node(id); n.core.Term() != term || n.core.Lead() != l {
+				t.Fatalf("prevote=%v: %s at term %d leader %q, want %d %s", pre, id, n.core.Term(), n.core.Lead(), term, l)
+			}
+		}
+	}
+}
+
+func TestReplicationAndFollowerRejectsProposals(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	for i := 0; i < 20; i++ {
+		if err := s.propose(l, fmt.Sprintf("v%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.tick(2)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	for _, id := range ids {
+		if id == l {
+			continue
+		}
+		if _, _, err := s.node(id).core.Propose(LogCommand, Vec[byte]("x")); err != ErrNotLeader {
+			t.Fatalf("follower %s accepted a proposal: %v", id, err)
+		}
+	}
+	if len(s.node(l).fsm) != 20 {
+		t.Fatalf("leader applied %d commands", len(s.node(l).fsm))
+	}
+}
+
+func TestLargeBacklogIsSentInBatches(t *testing.T) {
+	s := newSim(t, 3, false, false)
+	s.cfg.MaxEntriesPerMsg = 4
+	l := s.waitLeader()
+	var lag ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			lag = id
+			break
+		}
+	}
+	s.isolate(lag)
+	for i := 0; i < 50; i++ {
+		_ = s.propose(l, fmt.Sprintf("b%d", i))
+	}
+	s.heal()
+	s.tick(20)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if len(s.node(lag).fsm) != 50 {
+		t.Fatalf("lagging follower applied %d", len(s.node(lag).fsm))
+	}
+}
+
+func TestLeaderFailoverDiscardsUncommitted(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	old := s.waitLeader()
+	_ = s.propose(old, "a")
+	_ = s.propose(old, "b")
+	s.isolate(old)
+	// Accepted by the old leader alone: never committed.
+	_ = s.propose(old, "lost1")
+	_ = s.propose(old, "lost2")
+	s.tick(40)
+	nl := s.leader()
+	if nl == "" || nl == old {
+		t.Fatalf("no new leader (got %q)", nl)
+	}
+	if s.node(nl).core.Term() <= s.node(old).core.Term() && s.node(old).core.State() == Leader {
+		t.Fatal("new leader is not in a later term")
+	}
+	if err := s.propose(nl, "c"); err != nil {
+		t.Fatal(err)
+	}
+	// CheckQuorum: the cut-off leader stepped down by itself.
+	if s.node(old).core.State() == Leader {
+		t.Fatal("isolated leader still leads")
+	}
+	s.heal()
+	s.tick(20)
+	s.checkSafety()
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if got := s.node(old).state(); got != "a,b,c" {
+		t.Fatalf("old leader FSM %q, want a,b,c", got)
+	}
+}
+
+func TestMinorityPartitionCannotCommit(t *testing.T) {
+	s := newSim(t, 5, true, true)
+	l := s.waitLeader()
+	_ = s.propose(l, "x")
+	var minority, majority Vec[ServerID]
+	minority = append(minority, l)
+	for _, id := range s.ids() {
+		if id == l {
+			continue
+		}
+		if len(minority) < 2 {
+			minority = append(minority, id)
+		} else {
+			majority = append(majority, id)
+		}
+	}
+	s.partition(minority[:], majority[:])
+	commit := s.node(l).core.CommitIndex()
+	_ = s.propose(l, "minority-write")
+	s.tick(5)
+	if s.node(l).core.CommitIndex() != commit {
+		t.Fatal("a minority leader committed")
+	}
+	s.tick(40)
+	nl := s.leader()
+	if nl == "" || nl == l || !containsID(majority[:], nl) {
+		t.Fatalf("majority did not elect a leader (got %q)", nl)
+	}
+	_ = s.propose(nl, "majority-write")
+	s.checkSafety()
+	s.heal()
+	s.tick(30)
+	s.checkSafety()
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if got := s.node(l).state(); got != "x,majority-write" {
+		t.Fatalf("FSM %q", got)
+	}
+}
+
+func containsID(ids []const ServerID, id ServerID) bool {
+	for _, x := range ids {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// TestPreVoteKeepsTermsStable: a follower cut off for a long time campaigns
+// in pre-votes only, so when it returns it neither raises the term nor
+// unseats the leader.
+func TestPreVoteKeepsTermsStable(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	term := s.node(l).core.Term()
+	var f ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			f = id
+			break
+		}
+	}
+	s.isolate(f)
+	s.tick(100)
+	if s.node(f).core.Term() != term {
+		t.Fatalf("isolated follower raised its term to %d (was %d)", s.node(f).core.Term(), term)
+	}
+	s.heal()
+	s.tick(10)
+	if s.leader() != l || s.node(l).core.Term() != term {
+		t.Fatalf("leader %s term %d, want %s %d", s.leader(), s.node(l).core.Term(), l, term)
+	}
+
+	// Without pre-vote the returning follower forces an election.
+	s2 := newSim(t, 3, false, false)
+	l2 := s2.waitLeader()
+	term2 := s2.node(l2).core.Term()
+	var f2 ServerID
+	for _, id := range s2.ids() {
+		if id != l2 {
+			f2 = id
+			break
+		}
+	}
+	s2.isolate(f2)
+	s2.tick(100)
+	if s2.node(f2).core.Term() <= term2 {
+		t.Fatal("without pre-vote the isolated follower should have raised its term")
+	}
+	s2.heal()
+	s2.tick(30)
+	s2.checkSafety()
+	if s2.leader() == "" || s2.node(s2.leader()).core.Term() <= term2 {
+		t.Fatal("expected a new election after the follower returned")
+	}
+}
+
+func proposeConf(t *testing.T, s *sim, l ServerID, conf *const Configuration) {
+	if _, _, err := s.node(l).core.ProposeConfiguration(conf); err != nil {
+		t.Fatalf("propose configuration: %v", err)
+	}
+	s.settle()
+	s.tick(3)
+}
+
+func TestMembershipAddAndRemove(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	_ = s.propose(l, "before")
+	// n4 starts empty (not bootstrapped) and is added by the leader.
+	s.addNode("n4", disk{})
+	conf, _ := s.node(l).core.Configuration()
+	conf.Servers = append(conf.Servers, Server{Suffrage: Voter, ID: "n4", Address: "n4:1"})
+	proposeConf(t, &s, l, &conf)
+	// A second change while the first is uncommitted is refused.
+	_ = s.propose(l, "after-add")
+	s.tick(5)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if got := s.node("n4").state(); got != "before,after-add" {
+		t.Fatalf("n4 FSM %q", got)
+	}
+	if c, _ := s.node("n4").core.Configuration(); c.Voters() != 4 {
+		t.Fatalf("n4 sees %d voters", c.Voters())
+	}
+
+	// Remove the leader itself: it steps down once the change commits and
+	// the others elect a leader among themselves.
+	conf2, _ := s.node(l).core.Configuration()
+	var keep Configuration
+	for _, srv := range conf2.Servers {
+		if srv.ID != l {
+			keep.Servers = append(keep.Servers, srv)
+		}
+	}
+	proposeConf(t, &s, l, &keep)
+	s.tick(40)
+	if s.node(l).core.State() == Leader {
+		t.Fatal("removed leader still leads")
+	}
+	nl := s.leader()
+	if nl == "" || nl == l {
+		t.Fatalf("no leader among the remaining voters (%q)", nl)
+	}
+	_ = s.propose(nl, "after-remove")
+	s.tick(3)
+	var rest Vec[ServerID]
+	for _, id := range s.ids() {
+		if id != l {
+			rest = append(rest, id)
+		}
+	}
+	s.checkConverged(rest[:])
+	s.checkSafety()
+	// The removed server never campaigns, however long it waits.
+	s.isolate(l)
+	s.tick(60)
+	if s.node(l).core.State() != Follower {
+		t.Fatalf("removed server became %s", s.node(l).core.State())
+	}
+}
+
+func TestConfigurationChangesOneAtATime(t *testing.T) {
+	s := newSim(t, 3, false, false)
+	l := s.waitLeader()
+	var others Vec[ServerID]
+	for _, id := range s.ids() {
+		if id != l {
+			others = append(others, id)
+		}
+	}
+	// Cut the followers so the change stays uncommitted.
+	s.isolate(others[0])
+	s.isolate(others[1])
+	conf, _ := s.node(l).core.Configuration()
+	conf.Servers = append(conf.Servers, Server{Suffrage: Nonvoter, ID: "n9", Address: "n9:1"})
+	if _, _, err := s.node(l).core.ProposeConfiguration(&conf); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.node(l).core.ProposeConfiguration(&conf); err != ErrConfigurationChanging {
+		t.Fatalf("second change: %v, want ErrConfigurationChanging", err)
+	}
+}
+
+func TestNonvoterReplicatesButDoesNotCount(t *testing.T) {
+	s := newSim(t, 1, false, false)
+	l := s.waitLeader()
+	s.addNode("n2", disk{})
+	conf, _ := s.node(l).core.Configuration()
+	conf.Servers = append(conf.Servers, Server{Suffrage: Nonvoter, ID: "n2", Address: "n2:1"})
+	proposeConf(t, &s, l, &conf)
+	_ = s.propose(l, "x")
+	s.tick(3)
+	if got := s.node("n2").state(); got != "x" {
+		t.Fatalf("nonvoter FSM %q", got)
+	}
+	// The single voter still commits alone with the nonvoter cut off.
+	s.isolate("n2")
+	_ = s.propose(l, "y")
+	if got := s.node(l).state(); got != "x,y" {
+		t.Fatalf("leader FSM %q", got)
+	}
+	// A nonvoter never campaigns.
+	s.tick(60)
+	if s.node("n2").core.State() != Follower {
+		t.Fatal("nonvoter campaigned")
+	}
+}
+
+func TestSnapshotInstallOnLaggingFollower(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	var lag ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			lag = id
+			break
+		}
+	}
+	s.isolate(lag)
+	for i := 0; i < 30; i++ {
+		_ = s.propose(l, fmt.Sprintf("s%d", i))
+	}
+	s.snapshot(l, 2)
+	if s.node(l).core.FirstIndex() <= 3 {
+		t.Fatalf("leader did not compact (first index %d)", s.node(l).core.FirstIndex())
+	}
+	s.heal()
+	s.tick(20)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if s.node(lag).disk.snap.Index == 0 {
+		t.Fatal("follower caught up without the snapshot")
+	}
+	_ = s.propose(l, "after")
+	s.tick(2)
+	s.checkConverged(ids[:])
+
+	// A new, empty server added after compaction also starts from the snapshot.
+	s.addNode("n4", disk{})
+	conf, _ := s.node(l).core.Configuration()
+	conf.Servers = append(conf.Servers, Server{Suffrage: Voter, ID: "n4", Address: "n4:1"})
+	proposeConf(t, &s, l, &conf)
+	s.tick(10)
+	ids = s.ids()
+	s.checkConverged(ids[:])
+}
+
+func TestRestartRecovery(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	for i := 0; i < 10; i++ {
+		_ = s.propose(l, fmt.Sprintf("r%d", i))
+	}
+	s.snapshot(l, 3)
+	for i := 10; i < 15; i++ {
+		_ = s.propose(l, fmt.Sprintf("r%d", i))
+	}
+	s.tick(2)
+	want := s.node(l).state()
+	terms := map[ServerID]uint64{}
+	for _, id := range s.ids() {
+		terms[id] = s.node(id).core.Term()
+		s.crash(id)
+	}
+	// Restarted: FSMs hold only the snapshot until a leader commits again.
+	s.tick(60)
+	nl := s.waitLeader()
+	_ = s.propose(nl, "post")
+	s.tick(3)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if got := s.node(nl).state(); got != want+",post" {
+		t.Fatalf("after restart FSM %q, want %q", got, want+",post")
+	}
+	for _, id := range s.ids() {
+		if s.node(id).core.Term() < terms[id] {
+			t.Fatalf("%s went back from term %d to %d", id, terms[id], s.node(id).core.Term())
+		}
+	}
+}
+
+// A vote survives a restart: a server that voted in a term does not vote
+// for another candidate in that term after rebooting.
+func TestVoteIsPersisted(t *testing.T) {
+	s := newSim(t, 3, false, false)
+	n := s.node("n1")
+	n.core.Step(Message{Type: MsgVote, From: "n2", To: "n1", Term: 5, Index: 1, LogTerm: 1})
+	s.settle()
+	if s.node("n1").disk.hard.Vote != "n2" || s.node("n1").disk.hard.Term != 5 {
+		t.Fatalf("hard state %v", s.node("n1").disk.hard)
+	}
+	s.crash("n1")
+	s.node("n1").core.Step(Message{Type: MsgVote, From: "n3", To: "n1", Term: 5, Index: 1, LogTerm: 1})
+	rd := s.node("n1").core.Ready()
+	granted := false
+	for _, m := range rd.Messages {
+		if m.Type == MsgVoteResp && m.To == "n3" && !m.Reject {
+			granted = true
+		}
+	}
+	if granted {
+		t.Fatal("voted twice in one term across a restart")
+	}
+}
+
+func TestLeadershipTransfer(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	_ = s.propose(l, "a")
+	var target ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			target = id
+			break
+		}
+	}
+	if err := s.node(l).core.TransferLeadership(target); err != nil {
+		t.Fatal(err)
+	}
+	s.settle()
+	s.tick(2)
+	if s.leader() != target {
+		t.Fatalf("leader %q, want %s", s.leader(), target)
+	}
+	if err := s.propose(target, "b"); err != nil {
+		t.Fatal(err)
+	}
+	ids := s.ids()
+	s.tick(2)
+	s.checkConverged(ids[:])
+	if err := s.node(target).core.TransferLeadership("nope"); err != ErrUnknownServer {
+		t.Fatalf("transfer to unknown: %v", err)
+	}
+}
+
+func TestTransferToCutOffTargetTimesOut(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	l := s.waitLeader()
+	var target ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			target = id
+			break
+		}
+	}
+	s.isolate(target)
+	_ = s.propose(l, "x")
+	if err := s.node(l).core.TransferLeadership(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.propose(l, "refused"); err != ErrLeadershipTransferInProgress {
+		t.Fatalf("proposal during transfer: %v", err)
+	}
+	s.tick(12)
+	if s.node(l).core.LeadTransferee() != "" {
+		t.Fatal("transfer never timed out")
+	}
+	if err := s.propose(l, "accepted"); err != nil {
+		t.Fatalf("after the transfer timed out: %v", err)
+	}
+}
+
+// TestRandomFaults drives a 5-node cluster through seeded random
+// partitions, crashes and proposals and checks safety throughout and
+// convergence at the end.
+func TestRandomFaults(t *testing.T) {
+	for seed := uint64(1); seed <= 20; seed++ {
+		s := newSim(t, 5, seed%2 == 0, seed%3 != 0)
+		rng := seed * 2654435761
+		next := func() uint64 {
+			rng ^= rng << 13
+			rng ^= rng >> 7
+			rng ^= rng << 17
+			return rng
+		}
+		ids := s.ids()
+		n := 0
+		for step := 0; step < 400; step++ {
+			switch next() % 10 {
+			case 0:
+				s.heal()
+				a := ids[next()%5]
+				b := ids[next()%5]
+				if a != b {
+					s.partition([]const ServerID{a}, []const ServerID{b})
+				}
+			case 1:
+				s.heal()
+				s.isolate(ids[next()%5])
+			case 2:
+				s.crash(ids[next()%5])
+			case 3:
+				s.snapshot(ids[next()%5], next()%4)
+			default:
+				if l := s.leader(); l != "" {
+					_ = s.propose(l, fmt.Sprintf("x%d", n))
+					n++
+				}
+			}
+			s.tick(1)
+			s.checkSafety()
+		}
+		s.heal()
+		s.tick(80)
+		l := s.waitLeader()
+		_ = s.propose(l, "final")
+		s.tick(10)
+		s.checkSafety()
+		s.checkConverged(ids[:])
+	}
+}

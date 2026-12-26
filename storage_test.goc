@@ -1,0 +1,280 @@
+package raft
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func cmdLog(i uint64, term uint64) Log {
+	return Log{Index: i, Term: term, Type: LogCommand, Data: Vec[byte](fmt.Sprintf("c%d", i))}
+}
+
+func TestWALAppendReopenAndTruncate(t *testing.T) {
+	dir := t.TempDir()
+	w, c, err := openWAL(dir, 256) // tiny segments: many rotations
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if len(c.entries) != 0 {
+		t.Fatal("new WAL has entries")
+	}
+	var batch Vec[Log]
+	for i := uint64(1); i <= 40; i++ {
+		batch = append(batch, cmdLog(i, 1))
+	}
+	if err := w.append(batch[:]); err != nil {
+		t.Fatal(err)
+	}
+	// A follower's conflicting suffix: entries 31.. replaced by term 2.
+	var repl Vec[Log]
+	for i := uint64(31); i <= 35; i++ {
+		repl = append(repl, cmdLog(i, 2))
+	}
+	if err := w.append(repl[:]); err != nil {
+		t.Fatal(err)
+	}
+	w.close()
+	if len(w.segs) < 3 {
+		t.Fatalf("expected rotation, have %d segments", len(w.segs))
+	}
+	w2, c2, err2 := openWAL(dir, 256)
+	if err2 != nil {
+		t.Fatal(err2)
+		return
+	}
+	if c2.offset != 0 || len(c2.entries) != 35 {
+		t.Fatalf("reopened: offset %d, %d entries", c2.offset, len(c2.entries))
+	}
+	if c2.entries[30].Term != 2 || c2.entries[29].Term != 1 {
+		t.Fatal("truncation not replayed")
+	}
+	// Compaction drops whole segments below the point.
+	w2.compact(20)
+	w2.close()
+	_, c3, err3 := openWAL(dir, 256)
+	if err3 != nil {
+		t.Fatal(err3)
+		return
+	}
+	if c3.offset > 20 || c3.last() != 35 || !c3.offsetTermKnown {
+		t.Fatalf("after compaction: offset %d last %d known %v", c3.offset, c3.last(), c3.offsetTermKnown)
+	}
+}
+
+func TestWALTornTailIsCutOff(t *testing.T) {
+	dir := t.TempDir()
+	w, _, err := openWAL(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	var batch Vec[Log]
+	for i := uint64(1); i <= 5; i++ {
+		batch = append(batch, cmdLog(i, 1))
+	}
+	_ = w.append(batch[:])
+	path := w.segs[len(w.segs)-1].path
+	w.close()
+	// Half a record at the end, as a crash mid-write leaves it.
+	f, ferr := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	if ferr != nil {
+		t.Fatal(ferr)
+		return
+	}
+	_, _ = f.Write([]const byte{9, 0, 0, 0, 1, 2})
+	_ = f.Close()
+	w2, c, err2 := openWAL(dir, 0)
+	if err2 != nil {
+		t.Fatalf("reopen: %v", err2)
+		return
+	}
+	if c.last() != 5 {
+		t.Fatalf("last %d, want 5", c.last())
+	}
+	// Appending after the cut works and survives another reopen.
+	_ = w2.append([]const Log{cmdLog(6, 1)})
+	w2.close()
+	_, c2, _ := openWAL(dir, 0)
+	if c2.last() != 6 {
+		t.Fatalf("last %d, want 6", c2.last())
+	}
+}
+
+func TestWALCorruptMiddleSegmentIsAnError(t *testing.T) {
+	dir := t.TempDir()
+	w, _, _ := openWAL(dir, 128)
+	var batch Vec[Log]
+	for i := uint64(1); i <= 30; i++ {
+		batch = append(batch, cmdLog(i, 1))
+	}
+	_ = w.append(batch[:])
+	first := w.segs[0].path
+	w.close()
+	data, _ := os.ReadFile(first)
+	data[len(data)-1] ^= 0xff
+	_ = os.WriteFile(first, string(data[:]), 0o644)
+	if _, _, err := openWAL(dir, 128); err != ErrCorrupt {
+		t.Fatalf("open: %v, want ErrCorrupt", err)
+	}
+}
+
+func TestWALResetAfterSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	w, _, _ := openWAL(dir, 0)
+	_ = w.append([]const Log{cmdLog(1, 1), cmdLog(2, 1)})
+	if err := w.reset(100, 7); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.append([]const Log{cmdLog(101, 7)})
+	w.close()
+	_, c, err := openWAL(dir, 0)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if c.offset != 100 || c.offsetTerm != 7 || c.last() != 101 {
+		t.Fatalf("offset %d/%d last %d", c.offset, c.offsetTerm, c.last())
+	}
+}
+
+func TestHardStateRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	hs, err := readHardState(dir)
+	if err != nil || hs.Term != 0 {
+		t.Fatalf("missing meta: %v %v", hs, err)
+	}
+	want := HardState{Term: 9, Vote: "n2", Commit: 40}
+	if err := writeHardState(dir, &want); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := readHardState(dir)
+	if got != want {
+		t.Fatalf("got %v", got)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "meta"), "garbage!", 0o644)
+	if _, err := readHardState(dir); err == nil {
+		t.Fatal("corrupt meta accepted")
+	}
+}
+
+func TestSnapshotStoreRetainAndCorruption(t *testing.T) {
+	dir := t.TempDir()
+	s := snapshotStore{dir: dir, retain: 2}
+	for i := uint64(1); i <= 3; i++ {
+		meta := SnapshotMeta{Index: i * 10, Term: 1, Configuration: confOf([]const ServerID{"a"}), ConfigurationIndex: 1}
+		if err := s.save(&meta, []const byte(fmt.Sprintf("state-%d", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := len(s.list()); n != 2 {
+		t.Fatalf("%d snapshots kept, want 2", n)
+	}
+	meta, data, ok := s.latest()
+	if !ok || meta.Index != 30 || string(data[:]) != "state-3" || meta.Configuration.Voters() != 1 {
+		t.Fatalf("latest: %v %q", meta.Index, string(data[:]))
+	}
+	// A damaged newest snapshot falls back to the previous one.
+	files := s.list()
+	raw, _ := os.ReadFile(files[0].path)
+	raw[len(raw)-1] ^= 1
+	_ = os.WriteFile(files[0].path, string(raw[:]), 0o644)
+	meta2, data2, ok2 := s.latest()
+	if !ok2 || meta2.Index != 20 || string(data2[:]) != "state-2" {
+		t.Fatalf("fallback: %d %q", meta2.Index, string(data2[:]))
+	}
+	// A cancelled sink leaves nothing behind.
+	m := SnapshotMeta{Index: 99, Term: 1}
+	sink, err := s.create(&m)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	_, _ = sink.Write([]const byte("x"))
+	_ = sink.Cancel()
+	if len(s.list()) != 2 {
+		t.Fatal("cancelled snapshot was kept")
+	}
+}
+
+func TestCodecRoundTrip(t *testing.T) {
+	m := Message{Type: MsgApp, From: "a", To: "b", Term: 3, LogTerm: 2, Index: 7, Commit: 6, Reject: true, RejectHint: 4, Force: true,
+		Entries: Vec[Log]{cmdLog(8, 3), Log{Index: 9, Term: 3, Type: LogConfiguration, Data: EncodeConfiguration(&Configuration{})}},
+		Snapshot: SnapshotMeta{Index: 5, Term: 2, Configuration: confOf([]const ServerID{"a", "b"}), ConfigurationIndex: 1},
+		SnapshotData: Vec[byte]("snap")}
+	var b Vec[byte]
+	EncodeMessage(&b, &m)
+	got, err := DecodeMessage(b[:])
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	var b2 Vec[byte]
+	EncodeMessage(&b2, &got)
+	if string(b[:]) != string(b2[:]) || got.Index != 7 || len(got.Entries) != 2 || got.Snapshot == nil {
+		t.Fatal("round trip differs")
+	}
+	for cut := 0; cut < len(b); cut++ {
+		if _, err := DecodeMessage(b[:cut]); err == nil {
+			t.Fatalf("truncated message (%d of %d bytes) decoded", cut, len(b))
+		}
+	}
+}
+
+// A snapshot from the leader was saved but the crash came before the WAL
+// was reset: the stale tail is dropped and the log restarts after the
+// snapshot.
+func TestLoadDropsLogBehindSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	walDir, snapDir := dirs(dir)
+	w, _, _ := openWAL(walDir, 0)
+	_ = w.append([]const Log{cmdLog(1, 1), cmdLog(2, 1), cmdLog(3, 1)})
+	w.close()
+	s := snapshotStore{dir: snapDir, retain: 2}
+	meta := SnapshotMeta{Index: 100, Term: 4, Configuration: confOf([]const ServerID{"a"}), ConfigurationIndex: 50}
+	if err := s.save(&meta, []const byte("state")); err != nil {
+		t.Fatal(err)
+	}
+	w2, st, err := load(dir, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+		return
+	}
+	if len(st.entries) != 0 || !st.hasSnap || st.meta.Index != 100 {
+		t.Fatalf("entries %d snap %v", len(st.entries), st.meta.Index)
+	}
+	_ = w2.append([]const Log{cmdLog(101, 4)})
+	w2.close()
+	_, st2, err2 := load(dir, 0, 2)
+	if err2 != nil || len(st2.entries) != 1 || st2.entries[0].Index != 101 {
+		t.Fatalf("after restart: %v %d", err2, len(st2.entries))
+	}
+	// A log whose entry at the snapshot index has another term is dropped too.
+	dir2 := t.TempDir()
+	wd2, sd2 := dirs(dir2)
+	w3, _, _ := openWAL(wd2, 0)
+	_ = w3.append([]const Log{cmdLog(1, 1), cmdLog(2, 1), cmdLog(3, 2)})
+	w3.close()
+	s2 := snapshotStore{dir: sd2, retain: 2}
+	m2 := SnapshotMeta{Index: 2, Term: 3}
+	_ = s2.save(&m2, []const byte("x"))
+	_, st3, _ := load(dir2, 0, 2)
+	if len(st3.entries) != 0 {
+		t.Fatalf("conflicting log kept: %d entries", len(st3.entries))
+	}
+	// And one that agrees is kept, entries before the snapshot included.
+	dir3 := t.TempDir()
+	wd3, sd3 := dirs(dir3)
+	w4, _, _ := openWAL(wd3, 0)
+	_ = w4.append([]const Log{cmdLog(1, 1), cmdLog(2, 1), cmdLog(3, 2)})
+	w4.close()
+	s3 := snapshotStore{dir: sd3, retain: 2}
+	m3 := SnapshotMeta{Index: 2, Term: 1}
+	_ = s3.save(&m3, []const byte("x"))
+	_, st4, _ := load(dir3, 0, 2)
+	if len(st4.entries) != 3 {
+		t.Fatalf("agreeing log: %d entries", len(st4.entries))
+	}
+}

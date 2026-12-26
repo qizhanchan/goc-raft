@@ -1,0 +1,655 @@
+package raft
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"mem"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// On-disk layout of a server's directory:
+//
+//	meta                       the hard state (term, vote), replaced atomically
+//	wal/<first index>.wal      log segments: records of entries
+//	snapshots/<index>-<term>.snap
+//
+// A WAL record is [u32 length][u32 crc32(payload)][payload] (little
+// endian); the payload is a kind byte and its body: 1 = an entry, 2 = a
+// base (index, term). Every segment starts with a base naming the entry
+// before its first one: equal to the log's last entry it only confirms
+// continuity (and records the term a compacted log starts after);
+// anything else restarts the log there (a snapshot from the leader was
+// installed). An entry whose index is at or below the last one replaces it
+// and everything after it (a follower's truncated suffix). Every append is
+// fsynced. A torn record at the end of the last segment (a crash
+// mid-write) is cut off when the log is opened; anywhere else it is an
+// error.
+
+const (
+	recEntry = 1
+	recBase  = 2
+
+	// DefaultSegmentBytes is the size past which a new WAL segment starts.
+	DefaultSegmentBytes = 64 << 20
+)
+
+// ErrCorrupt is a damaged file in a server's directory.
+var ErrCorrupt = errors.New("raft: corrupt storage")
+
+func syncDir(dir string) {
+	if f, err := os.Open(dir); err == nil {
+		_ = f.Sync()
+		_ = f.Close()
+	}
+}
+
+// writeFileAtomic writes data to path through a temporary file, fsyncing
+// the file and the directory.
+func writeFileAtomic(path string, data []const byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, werr := f.Write(data); werr != nil {
+		_ = f.Close()
+		return werr
+	}
+	if serr := f.Sync(); serr != nil {
+		_ = f.Close()
+		return serr
+	}
+	if cerr := f.Close(); cerr != nil {
+		return cerr
+	}
+	if rerr := os.Rename(tmp, path); rerr != nil {
+		return rerr
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+func sealed(payload []const byte) Vec[byte] {
+	var out Vec[byte]
+	out = binary.LittleEndian.AppendUint32(move out, uint32(len(payload)))
+	out = binary.LittleEndian.AppendUint32(move out, crc32.ChecksumIEEE(payload))
+	out = append(out, payload...)
+	return move out
+}
+
+// unseal reads the record at b[off:]; n is 0 for a torn or damaged one.
+func unseal(b []const byte, off int) (Vec[byte], int) {
+	var out Vec[byte]
+	if len(b)-off < 8 {
+		return move out, 0
+	}
+	n := int(binary.LittleEndian.Uint32(b[off:]))
+	sum := binary.LittleEndian.Uint32(b[off+4:])
+	if n > len(b)-off-8 {
+		return move out, 0
+	}
+	p := b[off+8 : off+8+n]
+	if crc32.ChecksumIEEE(p) != sum {
+		return move out, 0
+	}
+	out = append(out, p...)
+	return move out, 8 + n
+}
+
+// ---- hard state ----
+
+func metaPath(dir string) string { return filepath.Join(dir, "meta") }
+
+func readHardState(dir string) (HardState, error) {
+	data, err := os.ReadFile(metaPath(dir))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return HardState{}, nil
+		}
+		return _, err
+	}
+	p, n := unseal(data[:], 0)
+	if n == 0 || n != len(data) {
+		return _, ErrCorrupt
+	}
+	d := decoder{b: p[:]}
+	hs := d.hardState()
+	if !d.done() {
+		return _, ErrCorrupt
+	}
+	return hs, nil
+}
+
+func writeHardState(dir string, hs *const HardState) error {
+	var p Vec[byte]
+	putHardState(&p, hs)
+	rec := sealed(p[:])
+	return writeFileAtomic(metaPath(dir), rec[:])
+}
+
+// ---- WAL ----
+
+type segment struct {
+	first uint64
+	path  string
+}
+
+// wal is the log store. It keeps no entries in memory (Core holds the
+// log); it knows the segments and the last index written.
+type wal struct {
+	dir          string
+	segs         Vec[segment]
+	cur          ?os.File
+	curSize      int64
+	last         uint64
+	lastTerm     uint64
+	segmentBytes int64
+}
+
+// walContents is what opening a WAL read back.
+type walContents struct {
+	entries Vec[Log]
+	// offset is the index before entries[0]; offsetTerm its term when
+	// known (a base record named it).
+	offset          uint64
+	offsetTerm      uint64
+	offsetTermKnown bool
+}
+
+func (c *const walContents) last() uint64 { return c.offset + uint64(len(c.entries)) }
+
+// termAt is the term of entry i when the contents know it.
+func (c *const walContents) termAt(i uint64) (uint64, bool) {
+	if i == c.offset {
+		return c.offsetTerm, c.offsetTermKnown
+	}
+	if i < c.offset || i > c.last() {
+		return 0, false
+	}
+	return c.entries[i-c.offset-1].Term, true
+}
+
+func segName(first uint64) string { return fmt.Sprintf("%020d.wal", first) }
+
+func listSegments(dir string) (Vec[segment], error) {
+	var out Vec[segment]
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return _, err
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".wal") {
+			continue
+		}
+		first, perr := strconv.ParseUint(strings.TrimSuffix(name, ".wal"), 10, 64)
+		if perr != nil {
+			continue
+		}
+		out = append(out, segment{first: first, path: filepath.Join(dir, name)})
+	}
+	slices.SortFunc(out[:], func(a, b segment) int {
+		if a.first < b.first {
+			return -1
+		}
+		if a.first > b.first {
+			return 1
+		}
+		return 0
+	})
+	return move out, nil
+}
+
+// openWAL reads every segment of dir (created if missing).
+func openWAL(dir string, segmentBytes int64) (wal, walContents, error) {
+	if segmentBytes <= 0 {
+		segmentBytes = DefaultSegmentBytes
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return _, _, err
+	}
+	segs, err := listSegments(dir)
+	if err != nil {
+		return _, _, err
+	}
+	var c walContents
+	started := false
+	for si := 0; si < len(segs); si++ {
+		data, rerr := os.ReadFile(segs[si].path)
+		if rerr != nil {
+			return _, _, rerr
+		}
+		off := 0
+		for off < len(data) {
+			p, n := unseal(data[:], off)
+			if n == 0 {
+				if si != len(segs)-1 {
+					return _, _, ErrCorrupt
+				}
+				// A torn tail: cut it off.
+				f, oerr := os.OpenFile(segs[si].path, os.O_RDWR, 0)
+				if oerr != nil {
+					return _, _, oerr
+				}
+				_ = f.Truncate(int64(off))
+				_ = f.Sync()
+				_ = f.Close()
+				break
+			}
+			off += n
+			if len(p) == 0 {
+				return _, _, ErrCorrupt
+			}
+			d := decoder{b: p[1:]}
+			switch p[0] {
+			case recBase:
+				idx := d.uvarint()
+				term := d.uvarint()
+				if !d.done() {
+					return _, _, ErrCorrupt
+				}
+				if started && idx == c.last() {
+					if t, ok := c.termAt(idx); ok && t != term {
+						return _, _, ErrCorrupt
+					}
+					if len(c.entries) == 0 {
+						c.offsetTerm, c.offsetTermKnown = term, true
+					}
+				} else {
+					c.entries.Clear()
+					c.offset, c.offsetTerm, c.offsetTermKnown = idx, term, true
+				}
+				started = true
+			case recEntry:
+				e := d.log()
+				if !d.done() || e.Index == 0 {
+					return _, _, ErrCorrupt
+				}
+				if !started {
+					c.offset = e.Index - 1
+					started = true
+				}
+				if e.Index <= c.offset {
+					c.entries.Clear()
+					c.offset = e.Index - 1
+					c.offsetTermKnown = false
+				} else if e.Index <= c.offset+uint64(len(c.entries)) {
+					c.entries.Truncate(int(e.Index - c.offset - 1))
+				}
+				if e.Index != c.offset+uint64(len(c.entries))+1 {
+					return _, _, ErrCorrupt
+				}
+				c.entries = append(c.entries, move e)
+			default:
+				return _, _, ErrCorrupt
+			}
+		}
+	}
+	lt, _ := c.termAt(c.last())
+	w := wal{dir: dir, segs: move segs, last: c.last(), lastTerm: lt, segmentBytes: segmentBytes}
+	return move w, move c, nil
+}
+
+func (w *wal) close() {
+	if f := mem.Take(&w.cur); f != nil {
+		var ff os.File = move f
+		_ = ff.Close()
+	}
+}
+
+// openCurrent opens the last segment for appending, or starts one.
+func (w *wal) openCurrent() error {
+	if w.cur != nil {
+		return nil
+	}
+	if len(w.segs) == 0 {
+		return w.rotate(w.last, w.lastTerm)
+	}
+	path := w.segs[len(w.segs)-1].path
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	st, serr := os.Stat(path)
+	if serr == nil {
+		w.curSize = st.Size()
+	}
+	w.cur = move f
+	return nil
+}
+
+// rotate starts a segment whose entries follow (prev, prevTerm).
+func (w *wal) rotate(prev, prevTerm uint64) error {
+	w.close()
+	first := prev + 1
+	path := filepath.Join(w.dir, segName(first))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	syncDir(w.dir)
+	w.segs = append(w.segs, segment{first: first, path: path})
+	w.cur = move f
+	w.curSize = 0
+	var p Vec[byte]
+	p = append(p, recBase)
+	putUvarint(&p, prev)
+	putUvarint(&p, prevTerm)
+	rec := sealed(p[:])
+	return w.write(rec[:])
+}
+
+func (w *wal) write(rec []const byte) error {
+	if w.cur != nil {
+		n, err := w.cur.Write(rec)
+		w.curSize += int64(n)
+		return err
+	}
+	return ErrCorrupt
+}
+
+func (w *wal) sync() error {
+	if w.cur != nil {
+		return w.cur.Sync()
+	}
+	return nil
+}
+
+// append writes entries (replacing any at or after the first one's index)
+// and fsyncs.
+func (w *wal) append(ents []const Log) error {
+	if len(ents) == 0 {
+		return nil
+	}
+	if err := w.openCurrent(); err != nil {
+		return err
+	}
+	for i := 0; i < len(ents); i++ {
+		// A new segment starts only where the log simply continues, so its
+		// base record is the entry before it.
+		if w.curSize >= w.segmentBytes && ents[i].Index == w.last+1 {
+			if err := w.sync(); err != nil {
+				return err
+			}
+			if err := w.rotate(w.last, w.lastTerm); err != nil {
+				return err
+			}
+		}
+		var p Vec[byte]
+		p = append(p, recEntry)
+		putLog(&p, &ents[i])
+		rec := sealed(p[:])
+		if err := w.write(rec[:]); err != nil {
+			return err
+		}
+		w.last = ents[i].Index
+		w.lastTerm = ents[i].Term
+	}
+	return w.sync()
+}
+
+// reset drops every segment and starts the log after (index, term): a
+// snapshot from the leader replaced it.
+func (w *wal) reset(index, term uint64) error {
+	w.close()
+	for _, s := range w.segs {
+		_ = os.Remove(s.path)
+	}
+	w.segs.Clear()
+	if err := w.rotate(index, term); err != nil {
+		return err
+	}
+	w.last, w.lastTerm = index, term
+	return w.sync()
+}
+
+// compact removes the segments that hold only entries up to upTo.
+func (w *wal) compact(upTo uint64) {
+	for len(w.segs) > 1 && w.segs[1].first <= upTo+1 {
+		s := w.segs.Remove(0)
+		_ = os.Remove(s.path)
+	}
+}
+
+// ---- snapshots ----
+
+const snapMagic = "GOCRAFTSNAP1\n"
+
+type snapshotStore struct {
+	dir    string
+	retain int
+}
+
+func snapName(index, term uint64) string { return fmt.Sprintf("%020d-%020d.snap", index, term) }
+
+// FileSnapshotSink is where an FSMSnapshot writes a snapshot. Close
+// publishes it; Cancel throws it away.
+type FileSnapshotSink struct {
+	store  snapshotStore
+	meta   SnapshotMeta
+	tmp    string
+	f      ?os.File
+	crc    uint32
+	n      uint64
+	closed bool
+	err    error
+}
+
+func (s *const snapshotStore) create(meta *const SnapshotMeta) (FileSnapshotSink, error) {
+	if err := os.MkdirAll(s.dir, 0o755); err != nil {
+		return _, err
+	}
+	tmp := filepath.Join(s.dir, snapName(meta.Index, meta.Term)+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
+		return _, err
+	}
+	var hdr Vec[byte]
+	hdr = append(hdr, snapMagic...)
+	var m Vec[byte]
+	putSnapshotMeta(&m, meta)
+	hdr = binary.LittleEndian.AppendUint32(move hdr, uint32(len(m)))
+	hdr = binary.LittleEndian.AppendUint32(move hdr, crc32.ChecksumIEEE(m[:]))
+	hdr = append(hdr, m[:]...)
+	if _, werr := f.Write(hdr[:]); werr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return _, werr
+	}
+	return FileSnapshotSink{store: *s, meta: meta.clone(), tmp: tmp, f: move f}, nil
+}
+
+// ID names the snapshot.
+func (k *const FileSnapshotSink) ID() string { return snapName(k.meta.Index, k.meta.Term) }
+
+// Write appends snapshot data.
+func (k *FileSnapshotSink) Write(p []const byte) (int, error) {
+	if k.closed {
+		return 0, errors.New("raft: snapshot sink closed")
+	}
+	if k.f != nil {
+		n, err := k.f.Write(p)
+		k.crc = crc32.Update(k.crc, crc32.IEEETable, p[:n])
+		k.n += uint64(n)
+		if err != nil {
+			k.err = err
+		}
+		return n, err
+	}
+	return 0, ErrCorrupt
+}
+
+// Close writes the trailer, fsyncs and publishes the snapshot, and drops
+// old ones beyond the retained count.
+func (k *FileSnapshotSink) Close() error {
+	if k.closed {
+		return nil
+	}
+	k.closed = true
+	f0 := mem.Take(&k.f)
+	if f0 == nil {
+		return ErrCorrupt
+	}
+	var f os.File = move f0
+	if k.err != nil {
+		_ = f.Close()
+		_ = os.Remove(k.tmp)
+		return k.err
+	}
+	var tr Vec[byte]
+	tr = binary.LittleEndian.AppendUint64(move tr, k.n)
+	tr = binary.LittleEndian.AppendUint32(move tr, k.crc)
+	if _, err := f.Write(tr[:]); err != nil {
+		_ = f.Close()
+		_ = os.Remove(k.tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(k.tmp)
+		return err
+	}
+	_ = f.Close()
+	final := strings.TrimSuffix(k.tmp, ".tmp")
+	if err := os.Rename(k.tmp, final); err != nil {
+		return err
+	}
+	syncDir(k.store.dir)
+	k.store.prune()
+	return nil
+}
+
+// Cancel abandons the snapshot.
+func (k *FileSnapshotSink) Cancel() error {
+	if k.closed {
+		return nil
+	}
+	k.closed = true
+	if f := mem.Take(&k.f); f != nil {
+		var ff os.File = move f
+		_ = ff.Close()
+	}
+	return os.Remove(k.tmp)
+}
+
+type snapFile struct {
+	index uint64
+	term  uint64
+	path  string
+}
+
+func (s *const snapshotStore) list() Vec[snapFile] {
+	var out Vec[snapFile]
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		return move out
+	}
+	for _, e := range ents {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".snap") {
+			if strings.HasSuffix(name, ".snap.tmp") {
+				_ = os.Remove(filepath.Join(s.dir, name))
+			}
+			continue
+		}
+		a, b, ok := strings.Cut(strings.TrimSuffix(name, ".snap"), "-")
+		if !ok {
+			continue
+		}
+		idx, e1 := strconv.ParseUint(a, 10, 64)
+		term, e2 := strconv.ParseUint(b, 10, 64)
+		if e1 != nil || e2 != nil {
+			continue
+		}
+		out = append(out, snapFile{index: idx, term: term, path: filepath.Join(s.dir, name)})
+	}
+	// Newest first.
+	slices.SortFunc(out[:], func(x, y snapFile) int {
+		if x.index != y.index {
+			if x.index > y.index {
+				return -1
+			}
+			return 1
+		}
+		if x.term > y.term {
+			return -1
+		}
+		if x.term < y.term {
+			return 1
+		}
+		return 0
+	})
+	return move out
+}
+
+func (s *const snapshotStore) prune() {
+	files := s.list()
+	for i := s.retain; i < len(files); i++ {
+		_ = os.Remove(files[i].path)
+	}
+}
+
+// readSnapshot reads and checks one snapshot file.
+func readSnapshot(path string) (SnapshotMeta, Vec[byte], error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return _, _, err
+	}
+	b := []const byte(data)
+	if len(b) < len(snapMagic)+8+12 || string(b[:len(snapMagic)]) != snapMagic {
+		return _, _, ErrCorrupt
+	}
+	off := len(snapMagic)
+	ml := int(binary.LittleEndian.Uint32(b[off:]))
+	mc := binary.LittleEndian.Uint32(b[off+4:])
+	off += 8
+	if ml > len(b)-off-12 || crc32.ChecksumIEEE(b[off:off+ml]) != mc {
+		return _, _, ErrCorrupt
+	}
+	d := decoder{b: b[off : off+ml]}
+	meta := d.snapshotMeta()
+	if !d.done() {
+		return _, _, ErrCorrupt
+	}
+	off += ml
+	body := b[off : len(b)-12]
+	n := binary.LittleEndian.Uint64(b[len(b)-12:])
+	sum := binary.LittleEndian.Uint32(b[len(b)-4:])
+	if n != uint64(len(body)) || crc32.ChecksumIEEE(body) != sum {
+		return _, _, ErrCorrupt
+	}
+	var out Vec[byte]
+	out = append(out, body...)
+	return move meta, move out, nil
+}
+
+// latest returns the newest readable snapshot; ok is false when there is
+// none.
+func (s *const snapshotStore) latest() (SnapshotMeta, Vec[byte], bool) {
+	files := s.list()
+	for _, f := range files {
+		if meta, data, err := readSnapshot(f.path); err == nil {
+			return move meta, move data, true
+		}
+	}
+	return SnapshotMeta{}, Vec[byte]{}, false
+}
+
+// save writes a snapshot received from a leader.
+func (s *const snapshotStore) save(meta *const SnapshotMeta, data []const byte) error {
+	sink, err := s.create(meta)
+	if err != nil {
+		return err
+	}
+	if _, werr := sink.Write(data); werr != nil {
+		_ = sink.Cancel()
+		return werr
+	}
+	return sink.Close()
+}
