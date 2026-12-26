@@ -160,6 +160,7 @@ type progress struct {
 	paused          bool
 	pendingSnapshot uint64
 	recentActive    bool
+	clock           uint64 // the latest of our clock readings it echoed
 	inflight        Vec[uint64]
 }
 
@@ -202,6 +203,11 @@ type Core struct {
 	rng              uint64
 
 	leadTransferee ServerID
+	// clock is the driver's (SetClock). After a transfer was tried, heirAt
+	// is when, and heir who may still act on it.
+	clock  uint64
+	heir   ServerID
+	heirAt uint64
 
 	msgs      Vec[Message]
 	prevHard  HardState
@@ -431,6 +437,7 @@ func (c *Core) becomeLeader() {
 	c.state = stateLeader
 	c.lead = c.id
 	c.leadTransferee = ""
+	c.heir = ""
 	c.resetTimers()
 	c.prs.Clear()
 	c.syncProgress()
@@ -657,7 +664,7 @@ func (c *Core) stepFollower(move m Message) {
 		c.electionElapsed = 0
 		c.lead = m.From
 		c.commitTo(m.Commit)
-		c.send(Message{Type: MsgHeartbeatResp, To: m.From})
+		c.send(Message{Type: MsgHeartbeatResp, To: m.From, Index: m.Index})
 	case MsgSnap:
 		c.electionElapsed = 0
 		c.lead = m.From
@@ -768,6 +775,15 @@ func (c *Core) stepLeader(move m Message) {
 	pr.recentActive = true
 	if m.Type == MsgHeartbeatResp {
 		pr.paused = false
+		if m.Index > pr.clock {
+			pr.clock = m.Index
+		}
+		if len(pr.inflight) >= c.cfg.MaxInflight {
+			// A full window with nobody answering may be lost altogether.
+			// Free one place: the append sent in it is refused if there is
+			// a gap, and that starts over from what the follower has.
+			_ = pr.inflight.Remove(0)
+		}
 		behind := pr.match < c.lastIndex()
 		c.prs[m.From] = move pr
 		if behind {
@@ -881,7 +897,7 @@ func (c *Core) bcastHeartbeat() {
 		if commit > c.committed {
 			commit = c.committed
 		}
-		c.send(Message{Type: MsgHeartbeat, To: id, Commit: commit})
+		c.send(Message{Type: MsgHeartbeat, To: id, Commit: commit, Index: c.clock})
 	}
 }
 
@@ -1024,6 +1040,7 @@ func (c *Core) TransferLeadership(to ServerID) error {
 		return ErrUnknownServer
 	}
 	c.leadTransferee = to
+	c.heir, c.heirAt = to, c.clock
 	c.electionElapsed = 0
 	caughtUp := false
 	if p := &c.prs[to]; p != nil {
@@ -1035,6 +1052,55 @@ func (c *Core) TransferLeadership(to ServerID) error {
 		c.sendAppend(to)
 	}
 	return nil
+}
+
+// SetClock tells the time to stamp heartbeats with: any clock that never
+// goes back and that only this driver reads (monotonic milliseconds, say).
+func (c *Core) SetClock(now uint64) {
+	if now > c.clock {
+		c.clock = now
+	}
+}
+
+// QuorumClock is the latest reading of the clock at which a quorum was still
+// following this leader: they answered heartbeats sent then. With CheckQuorum
+// they ignore other candidates for ElectionTick of their ticks after such a
+// heartbeat, so until (almost) that much later there is no other leader, and
+// the leader may act on its own state without asking. 0 means nothing is
+// known: not the leader, no quorum yet, or leadership is being handed over.
+//
+// A server that restarts has forgotten whom it follows; the driver must keep
+// votes that are not forced from it for as long as an election timeout.
+func (c *const Core) QuorumClock() uint64 {
+	if c.state != stateLeader || c.leadTransferee != "" {
+		return 0
+	}
+	if c.heir != "" {
+		// An heir that did not take over may still be told to: only what it
+		// echoes from after that shows it has not been.
+		if p := &c.prs[c.heir]; p != nil {
+			if p.clock <= c.heirAt {
+				return 0
+			}
+		}
+	}
+	var at Vec[uint64]
+	for id, p := range c.prs {
+		if !c.latest().conf.IsVoter(id) {
+			continue
+		}
+		if id == c.id {
+			at.push(c.clock)
+		} else {
+			at.push(p.clock)
+		}
+	}
+	slices.Sort(at[:])
+	q := c.quorum()
+	if len(at) < q {
+		return 0
+	}
+	return at[len(at)-q]
 }
 
 // ReportUnreachable tells the leader a message to id was lost.

@@ -534,3 +534,98 @@ func TestRandomFaults(t *testing.T) {
 		s.checkConverged(ids[:])
 	}
 }
+
+// A follower whose whole window of appends got lost must be sent them again
+// once it answers heartbeats.
+func TestLostWindowIsResent(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	s.cfg.MaxInflight = 4
+	for i := 0; i < len(s.nodes); i++ {
+		s.nodes[i].core.cfg.MaxInflight = 4
+	}
+	l := s.waitLeader()
+	_ = s.propose(l, "a")
+	s.tick(3)
+	var lag ServerID
+	for _, id := range s.ids() {
+		if id != l {
+			lag = id
+		}
+	}
+	// Only this direction loses messages, and for less than an election.
+	s.cut[string(l)+"->"+string(lag)] = true
+	for i := 0; i < 20; i++ {
+		_ = s.propose(l, fmt.Sprintf("b%d", i))
+	}
+	delete(s.cut, string(l)+"->"+string(lag))
+	s.tick(10)
+	ids := s.ids()
+	s.checkConverged(ids[:])
+	if len(s.node(lag).fsm) != 21 {
+		t.Fatalf("the follower applied %d of 21", len(s.node(lag).fsm))
+	}
+}
+
+// The leader's quorum clock stops with its quorum, and is gone before
+// another leader can be elected.
+func TestQuorumClock(t *testing.T) {
+	s := newSim(t, 3, true, true)
+	now := uint64(0)
+	step := func(s *sim, now *uint64) {
+		*now++
+		for i := 0; i < len(s.nodes); i++ {
+			s.nodes[i].core.SetClock(*now)
+		}
+		s.tick(1)
+	}
+	l := s.waitLeader()
+	for k := 0; k < 20; k++ {
+		step(&s, &now)
+	}
+	if at := s.node(l).core.QuorumClock(); at != now {
+		t.Fatalf("quorum at %d, now %d", at, now)
+	}
+	for _, id := range s.ids() {
+		if id != l && s.node(id).core.QuorumClock() != 0 {
+			t.Fatalf("a follower claims a quorum")
+		}
+	}
+	cut := now
+	s.isolate(l)
+	for k := 0; k < 60; k++ {
+		step(&s, &now)
+		if at := s.node(l).core.QuorumClock(); at > cut {
+			t.Fatalf("quorum at %d after the cut at %d", at, cut)
+		}
+		if nl := s.leader(); nl != "" && nl != l {
+			if now-cut < uint64(s.cfg.ElectionTick) {
+				t.Fatalf("a new leader %d ticks after the old one's quorum", now-cut)
+			}
+			break
+		}
+	}
+	if nl := s.leader(); nl == "" || nl == l {
+		t.Fatalf("no new leader")
+	}
+	// While it hands over leadership, and until the heir is known not to
+	// have been told, a leader vouches for nothing.
+	s.heal()
+	for k := 0; k < 30; k++ {
+		step(&s, &now)
+	}
+	l = s.leader()
+	heir := ServerID("")
+	for _, id := range s.ids() {
+		if id != l {
+			heir = id
+		}
+	}
+	s.cut[string(l)+"->"+string(heir)] = true
+	_ = s.node(l).core.TransferLeadership(heir)
+	for k := 0; k < 15; k++ {
+		step(&s, &now)
+	}
+	if s.leader() == l && s.node(l).core.QuorumClock() != 0 {
+		t.Fatalf("vouches although the heir may take over")
+	}
+}

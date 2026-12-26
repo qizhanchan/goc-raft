@@ -17,7 +17,7 @@ import "github.com/qizhanchan/goc-raft" // 包名 raft
 
 ## 功能
 
-选举（PreVote、CheckQuorum/领导租约）、日志复制（probe/replicate 流控、每条消息最多 `MaxAppendEntries` 条、在途上限）、
+选举（PreVote、CheckQuorum/领导租约；`Core.SetClock` / `QuorumClock` 供驱动判断自己是否仍是唯一的领导者）、日志复制（probe/replicate 流控、每条消息最多 `MaxAppendEntries` 条、在途上限）、
 冲突截断、单成员变更（一次只允许一个未提交的配置，hashicorp 式“追加即生效”）、非投票成员、移除领导者（提交后下台）、
 领导权转移（追平后 TimeoutNow，超时放弃）、快照（本地触发 + 阈值自动 + 向落后/新成员发送 InstallSnapshot）、日志压缩
 （保留 `TrailingLogs`）、重启恢复（快照 + WAL 重放，FSM 从快照恢复后重放提交的条目）。
